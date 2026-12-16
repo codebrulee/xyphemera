@@ -14,15 +14,19 @@ struct Mark {
     opxy::u16 phase;
 };
 
-// A pressure system on Cloud's map, from one imagined grain: where it is on the
-// globe (tenths of a degree), when it began and how long its grain is (Q10 s), and
-// its stretch and tilt.
+// A pressure system on Weather's map, from one imagined grain: how far back in the
+// recording it came from and where it sits in the stereo field (Q15, -1 to 1), when it
+// began and how long its grain is (Q10 s), its tilt and stretch, its pitch's latitude
+// (tenths) and whether it plays backwards (drifting west).
 struct System {
-    opxy::i16 lat, lon;
+    opxy::i16 back, pan;
     opxy::u32 born;
     opxy::u16 length;
     opxy::i16 tilt;   // tenths
     opxy::u16 stretch;  // Q10, 1.2 to 2.5
+    opxy::i16 pitch_lat;
+    opxy::u16 backward;
+    opxy::u16 spare;
 };
 
 // Everything the screen keeps between frames. Times are Q10 seconds since the
@@ -34,21 +38,30 @@ struct DisplayState {
     opxy::u32 random;     // xorshift, for the imagined grains
     opxy::u32 mode;       // the mode last drawn
     opxy::i32 wobble;     // the globe's nod with Drift, Q10 tenths
-    opxy::i32 spin;       // the globe's turn, Q10 tenths
+    opxy::i32 spin;       // the globe's turn, Q10 tenths: a new Pitch set turns it, Drift drifts it (Earthshine's)
+    opxy::i32 spin_target;  // where the turn is heading (it coasts there, as Earthshine's)
+    opxy::u32 last_choices;  // the Pitch set as last seen: each set's step turns the globe an eighth
     opxy::i32 sway;       // Droop's slow sway (Cloud), Q15 of its 4 s
     opxy::u32 key;        // the outlines' next key
     opxy::i32 day_radius; // the radius the day side was last drawn at
     // Spring: its cycle (2^32 a turn), when its next grain is due (Q16 s) and its grains.
     opxy::u32 spring_phase;
     opxy::i32 spring_wait;
+    opxy::i32 radius;          // the globe's radius, whole px: smaller with more Space (Earthshine's Dry, reversed)
+    opxy::i32 shown_slots[8];  // the controls as the screens show them (Q15), eased as Earthshine's
+    opxy::u32 orbit_shown;  // the moon's turn as shown (2^32 a turn): never faster than once in 6 s
     Mark marks[48];
     opxy::u32 marks_next;
     // Cloud: when the next grain is due (Q10) and its systems.
     opxy::i32 due;
     System systems[16];
     opxy::u32 systems_next;
-    opxy::u32 cloud_turn;  // which half of its work Cloud does this frame
-    opxy::i32 field[21 * 21];  // the pressure over a 20 x 20 grid across the disc, Q12
+    opxy::u32 cloud_turn;  // 1 once Weather's field and knobs are under way (0: snap to them)
+    opxy::u32 bg_time;     // the background's own time, Q15 s (it runs at Activity's speed)
+    opxy::i32 eased[6];    // the knobs' looks, eased (cloud_screen's kEase...)
+    // The pressure over a 24 x 24 grid across the disc, Q12: as shown (eased) and as it should be.
+    opxy::i16 field[25 * 25];
+    opxy::i16 field_target[25 * 25];
     // Satellite (Stretch): the recording's newest moment and the play point (Q10 s),
     // and the play point as shown: running forward to a jump over 0.45 s.
     opxy::i32 write, head, shown, leap_from;

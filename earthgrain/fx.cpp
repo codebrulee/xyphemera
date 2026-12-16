@@ -1,6 +1,5 @@
 #include "core.h"
 #include "native/grain.hpp"
-#include "native/space.hpp"
 #include <opxy/q31.hpp>
 
 // Earthgrain, a granular looper: a send effect that records what it hears into a
@@ -15,7 +14,7 @@
 // Modes: Cloud (grains at random places in the last moments of the recording, or anywhere
 // in a held phrase), Stretch (grains laid evenly along a play point that moves slower than
 // time, so the sound slows without changing pitch), Spring (grains whose spacing breathes)
-// and Slice (the phrase cut at its onsets). Space, a light reverb, follows the grains.
+// and Slice (the phrase cut at its onsets). Echo, a subtle ping-pong delay, follows the grains.
 // A send effect: it returns only the wet.
 namespace earthgrain {
 namespace {
@@ -39,6 +38,9 @@ enum { kActivity, kSize, kShape, kPitch, kDrift, kRepeats, kDroop, kSpace, kMode
 const u32 kMotions = 6;
 // Hold's nine choices: forever, then fading over 64 s, 32 s .. 1 s, then off.
 const u32 kHolds = 9;
+// Hold's choices run off, 1 s, 2 s .. 64 s, forever (off first: a new project's default);
+// the code below counts the other way, from forever (0) to off (8).
+inline u32 hold_choice(const i32* parameters);
 const i32 kFull = 8388607;  // the held drone at full level, Q23
 const u32 kModes = 4;  // Cloud, Stretch, Spring, Slice
 
@@ -58,8 +60,8 @@ struct Grain {
 };
 const u32 kGrains = 16;
 
-// The buffer: the grains, the last block's output (what Repeats feeds back), room kept for
-// Space, then the recording (16-bit float samples, encode(), with one copy of its first sample after its end
+// The buffer: the grains, the last block's output (what Repeats feeds back), the echo's line,
+// then the recording (16-bit float samples, encode(), with one copy of its first sample after its end
 // so a read never wraps between two samples).
 const u32 kGrainWords = kGrains * sizeof(Grain) / 4;
 const u32 kFeedbackOffset = kGrainWords;
@@ -68,12 +70,14 @@ const u32 kOnsets = 64;
 const u32 kOnsetGap = kRate * 6 / 100;  // 60 ms
 const i32 kOnsetFloor = 12;             // Q15
 const u32 kOnsetOffset = kFeedbackOffset + opxy::block_frames;
-// Space's scratch for a block (at half rate): each side diffused, half the loop's sum, and
-// what it gives each side.
+// Scratch for a block (at half rate): the dry input each side, then room for play().
 const u32 kHalfBlock = opxy::block_frames / 2;
 const u32 kScratchOffset = kOnsetOffset + kOnsets;
-const u32 kSpaceOffset = kScratchOffset + 5 * kHalfBlock;  // (scratch: the dry input at half rate, then a block for play())
-const u32 kRecordingOffset = kSpaceOffset + kSpaceWords;
+const u32 kEchoOffset = kScratchOffset + 5 * kHalfBlock;  // (scratch: the dry input at half rate, then a block for play())
+// The echo's line: both sides packed 16 bits each, at half rate: up to 0.6 s.
+const u32 kEchoWords = 13312;
+const u32 kEchoLongest = kEchoWords - 2;
+const u32 kRecordingOffset = kEchoOffset + kEchoWords;
 const u32 kLength = (kBufferWords - kRecordingOffset) * 2 - 2;  // about 5.74 s
 static_assert(static_cast<unsigned long long>(kLength) * 16384 < 4294967296ull, "positions are Q14 in 32 bits");
 
@@ -151,6 +155,8 @@ u32 choice(i32 word, u32 count) {
     const u32 index = ((static_cast<u32>(control(word)) >> 16) * count) >> 15;
     return index < count ? index : count - 1;
 }
+// Hold as the code counts it: 0 forever, 1 64 s .. 7 1 s, 8 off.
+inline u32 hold_choice(const i32* parameters) { return kHolds - 1 - choice(parameters[kHold], kHolds); }
 
 u32 next(State& s) {
     u32 x = s.random;
@@ -843,48 +849,85 @@ void initialize(State& state) {
     state.rest[0] = state.rest[1] = 0;
 }
 
-// Space: a light reverb after the grains (not fed back by Repeats). Each side passes through
-// two diffusers, then into a loop of four lines mixed together each time round (a Householder
-// mix), darkened a little as they go; Space sets how much of it is heard and how long it
-// lasts, about 0.4 s to 2.3 s. It runs at half rate, its eight lines sharing 4096 words of the
-// buffer (native/space.hpp). Cleared a block at a time at first.
-// (In samples at half rate: Space runs at 22.05 kHz, its loop darkening the top anyway.)
-static_assert(2406 + 937 + 1 <= kSpaceWords, "Space's lines fit (native/space.hpp's last line)");
-const i32 kSpaceWet = 1503238554;   // 0.7 (Q31)
-void space(State& s, i32* words, i32* scratch, i32* left, i32* right, opxy::Parameters p) {
-    if (s.space_cleared < kSpaceWords) {
-        const u32 end = s.space_cleared + 1024 < kSpaceWords ? s.space_cleared + 1024 : kSpaceWords;
+
+// Echo: a subtle ping-pong delay after the grains and the dry input (not fed back by
+// Repeats). One control: off at 0; rising, more of it (up to 0.45 of the
+// level), longer tails (feedback 0.15 to 0.7) and the repeats spreading from the centre to
+// bouncing fully left and right (ping-pong 0 to 1). Its time: on tempo a dotted eighth,
+// free 3/8 s; at most 0.6 s (halved until it fits). It runs at half rate, the repeats
+// darkened by a one-pole in the loop, both sides packed into one word (16-bit floats, as the
+// recording's). The time glides a sample a step when it changes.
+// Each side kept as the recording keeps its samples (encode(): a 16-bit float, so any level
+// keeps its precision), Q31 in and out.
+inline i32 unpack_hi(u32 w) { return decode(static_cast<opxy::i16>(w >> 16)) << 2; }
+inline i32 unpack_lo(u32 w) { return decode(static_cast<opxy::i16>(w & 0xffff)) << 2; }
+inline i32 to_q23(i32 v) { v >>= 8; return v > kTop ? kTop : v < -kTop ? -kTop : v; }
+inline u32 pack(i32 l, i32 r) {
+    return (static_cast<u32>(static_cast<opxy::u16>(encode(to_q23(l)))) << 16) | static_cast<opxy::u16>(encode(to_q23(r)));
+}
+void echo(State& s, i32* words_signed, i32* scratch, i32* left, i32* right, const opxy::Transport& t, opxy::Parameters p) {
+    u32* words = reinterpret_cast<u32*>(words_signed);
+    const i32 amount = control(p[kSpace]);
+    if (amount < 21474836) return;  // under 1%: none (its tail waits in the line)
+    if (s.space_cleared < kEchoWords) {
+        const u32 end = s.space_cleared + 2048 < kEchoWords ? s.space_cleared + 2048 : kEchoWords;
         for (u32 n = s.space_cleared; n < end; ++n) words[n] = 0;
         s.space_cleared = end;
+        s.space_damp[3] = 0;  // the line's input fades in once it runs
+        // The dry as it will be once the echo runs, so it doesn't step when it starts.
+        const i32 trim = kMaximum - (amount >> 2);
+        for (u32 i = 0; i < opxy::block_frames; ++i) { left[i] = multiply(left[i], trim); right[i] = multiply(right[i], trim); }
         return;
     }
-    const i32 amount = control(p[kSpace]);
-    if (amount < 21474836) return;  // under 1%: none (its tail waits in the lines)
-    // How long it lasts: 0.3 s x 2^(3.3 amount); each loop line's gain loses 60 dB in that time.
-    const u32 lasts = (13230u * (power_of_two(multiply(amount, 216269)) >> 8)) >> 8;  // samples
-    const i32 dry = kMaximum - (amount >> 1), wet = multiply(amount, kSpaceWet);
-    const u32 half_lasts = lasts / 2;
-    i32 gain[4];
-    for (u32 k = 0; k < 4; ++k)
-        gain[k] = static_cast<i32>(power_of_two(static_cast<i32>(15u * 65536u - 653131u * kSpaceLengths[4 + k] / half_lasts)));
-    // The block: native/space.hpp (scratch holds the dry input process() left, at half rate).
-    SpaceJob job;
-    job.left = left;
-    job.right = right;
-    job.at = s.space_at;
-    job.dry = dry;
-    job.wet = wet;
-    for (u32 k = 0; k < 4; ++k) {
-        job.gain[k] = gain[k];
-        job.damp[k] = s.space_damp[k];
+    // The time, in half-rate samples.
+    u32 time = synced(p, t) ? half_beat(t) * 3 / 4 : 8269;  // dotted eighth (3/8 beat x 2 halves / 2 rate) or 3/8 s
+    while (time > kEchoLongest) time /= 2;
+    i32& shown = s.space_damp[2];  // the time as it glides
+    if (shown <= 0) shown = static_cast<i32>(time);
+    const i32 wet = multiply(amount, 966367642);           // up to 0.45
+    const i32 feedback = 322122547 + multiply(amount, 1181116006);  // 0.15 + 0.55 x amount
+    const i32 cross = amount;                               // ping-pong: 0 straight .. 1 crossed
+    const i32 straight = kMaximum - amount;
+    const i32 dry = kMaximum - (amount >> 2);
+    const i32* dl = scratch;
+    const i32* dr = scratch + kHalfBlock;
+    i32 damp_l = s.space_damp[0], damp_r = s.space_damp[1];
+    i32 fade = s.space_damp[3];  // the line's input fading in, Q31, over 1024 half-rate samples (46 ms)
+    i32 last_l = s.space_last[0], last_r = s.space_last[1];
+    u32 m = s.space_at;
+    for (u32 i = 0; i < kHalfBlock; ++i) {
+        if (shown < static_cast<i32>(time)) ++shown; else if (shown > static_cast<i32>(time)) --shown;
+        // Down to half rate, as Space: each pair averaged and halved, with the dry input.
+        const i32 xl = dl[i] + (left[2 * i] >> 2) + (left[2 * i + 1] >> 2);
+        const i32 xr = dr[i] + (right[2 * i] >> 2) + (right[2 * i + 1] >> 2);
+        const u32 behind = static_cast<u32>(shown);  // (a wrap, not a remainder: no division)
+        const u32 back = words[m >= behind ? m - behind : m + kEchoWords - behind];
+        const i32 yl = unpack_hi(back), yr = unpack_lo(back);
+        // The loop: each side's repeat goes back straight, or across to the other side.
+        const i32 fl = multiply(yl, straight) + multiply(yr, cross), fr = multiply(yr, straight) + multiply(yl, cross);
+        damp_l += (fl - damp_l) >> 1;
+        damp_r += (fr - damp_r) >> 1;
+        // In: as ping-pong rises, the input goes in mono on the left, so the repeats bounce.
+        const i32 mono = (xl >> 1) + (xr >> 1);
+        if (fade < kMaximum) fade = fade > kMaximum - 2097152 ? kMaximum : fade + 2097152;
+        const i32 in_l = multiply(multiply(xl, straight) + multiply(mono, cross), fade), in_r = multiply(multiply(xr, straight), fade);
+        words[m] = pack(in_l + multiply(damp_l, feedback), in_r + multiply(damp_r, feedback));
+        m = m + 1 == kEchoWords ? 0 : m + 1;
+        // Back to full rate, each new sample halfway from the last.
+        const i32 wl = multiply(yl, wet) << 1, wr = multiply(yr, wet) << 1;
+        left[2 * i] = multiply(left[2 * i], dry) + (last_l >> 1) + (wl >> 1);
+        right[2 * i] = multiply(right[2 * i], dry) + (last_r >> 1) + (wr >> 1);
+        left[2 * i + 1] = multiply(left[2 * i + 1], dry) + wl;
+        right[2 * i + 1] = multiply(right[2 * i + 1], dry) + wr;
+        last_l = wl;
+        last_r = wr;
     }
-    job.last[0] = s.space_last[0];
-    job.last[1] = s.space_last[1];
-    space_block(words, scratch, &job);
-    for (u32 k = 0; k < 4; ++k) s.space_damp[k] = job.damp[k];
-    s.space_last[0] = job.last[0];
-    s.space_last[1] = job.last[1];
-    s.space_at = (s.space_at - kHalfBlock) & kSpaceMask;
+    s.space_damp[0] = damp_l;
+    s.space_damp[1] = damp_r;
+    s.space_damp[3] = fade;
+    s.space_last[0] = last_l;
+    s.space_last[1] = last_r;
+    s.space_at = m;
 }
 
 // Idle. The send bus plays at about 2^18 (Q31) when steady, so a swing of 2^6 is about 72 dB
@@ -920,7 +963,7 @@ bool sound(const State& s) {
            s.rewrite <= s.region_length && (s.head >> 8) < kLength && s.spring_anchor < kLength &&
            s.fade >= 0 && s.fade <= kFull && s.loudest >= 0 && s.loudest <= 65535 && s.dc > -(1 << 28) && s.dc < (1 << 28) &&
            s.tone_level >= 0 && s.tone_level <= (1 << 24) && s.held_level >= 0 && s.held_level <= 65535 &&
-           s.lift >= 1024 && s.lift <= 16384 && s.trim >= 16384 && s.trim <= 32767 && s.space_at <= kSpaceMask && s.space_cleared <= kSpaceWords;
+           s.lift >= 1024 && s.lift <= 16384 && s.trim >= 16384 && s.trim <= 32767 && s.space_at < kEchoWords && s.space_cleared <= kEchoWords && s.space_damp[2] >= 0 && s.space_damp[2] <= static_cast<i32>(kEchoLongest);
 }
 void check_grains(Grain* grains) {
     const i32 fastest = 1 << 18;  // the highest harmonic, bent up an octave, with room to spare
@@ -1089,12 +1132,12 @@ void process(State& state, opxy::Buffer buffer, const opxy::Transport& transport
         }
     } else if (!state.frozen && state.recorded && state.clock - state.last_loud > kHoldAfter) {
         // Hold off holds nothing: the grains run out as the recording goes quiet.
-        if (choice(parameters[kHold], kHolds) < kHolds - 1) hold(state);
+        if (hold_choice(parameters) < kHolds - 1) hold(state);
         else state.recorded = 0;
     }
     // Hold: held, the drone holds for good (the first choice) or fades away over 64 s, 32 s ..
     // 1 s.
-    const u32 holding = choice(parameters[kHold], kHolds);
+    const u32 holding = hold_choice(parameters);
     if (!state.frozen || holding == 0) {
         state.fade = kFull;
     } else if (state.fade > 0) {
@@ -1139,7 +1182,7 @@ void process(State& state, opxy::Buffer buffer, const opxy::Transport& transport
         }
     if (!live || !state.frozen) state.draining = 0;
     for (u32 i = 0; i < frames; ++i) feedback[i] = ((left[i] >> 1) + (right[i] >> 1)) >> 3;  // Q23
-    space(state, buffer.words + kSpaceOffset, buffer.words + kScratchOffset, left, right, parameters);
+    echo(state, buffer.words + kEchoOffset, buffer.words + kScratchOffset, left, right, transport, parameters);
     // Doubled, then rounded off above three-quarters scale, and back to the bus's level. Most
     // samples are well under the knee (Q15 24575, doubled): those only shift.
     const i32 under = 24575 << 10, over = 24576 << 10;

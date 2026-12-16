@@ -59,7 +59,7 @@
     {
       "id": "drift",
       "label": "Drift",
-      "default": 0.3,
+      "default": 0,
       "mapping": {
         "kind": "linear",
         "minimum": 0,
@@ -91,8 +91,8 @@
     },
     {
       "id": "space",
-      "label": "Space",
-      "default": 0.3,
+      "label": "Echo",
+      "default": 0,
       "mapping": {
         "kind": "linear",
         "minimum": 0,
@@ -155,15 +155,15 @@
       "mapping": {
         "kind": "enum",
         "labels": [
-          "forever",
-          "64 s",
-          "32 s",
-          "16 s",
-          "8 s",
-          "4 s",
-          "2 s",
+          "off",
           "1 s",
-          "off"
+          "2 s",
+          "4 s",
+          "8 s",
+          "16 s",
+          "32 s",
+          "64 s",
+          "forever"
         ]
       }
     }
@@ -173,7 +173,7 @@
     "bufferBytes": 524288,
     "transport": 1,
     "display": {
-      "stateBytes": 2556,
+      "stateBytes": 3432,
       "stateAlignment": 4,
       "paths": 4,
       "points": 64,

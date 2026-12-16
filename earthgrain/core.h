@@ -49,6 +49,9 @@ struct State {
     opxy::u32 slice;      // the last slice played
     // Space: where its lines are (all eight turn together through its part of the buffer),
     // the loop's damping, and how much of the buffer it has cleared since initialize.
+    // The echo (its fields keep Space's names): where its line writes, its feedback filters
+    // (0, 1), the time as it glides (2) and its input's fade-in (3), its last output each
+    // side, and how much of its line it has cleared.
     opxy::u32 space_at;
     opxy::i32 space_damp[4];
     opxy::i32 space_last[2];  // its last output each side, to interpolate from

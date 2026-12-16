@@ -78,10 +78,10 @@ u32 grey(i32 level) { return kGreyOf[clamp(level, 0, 255)]; }
 // us, Q10) as it is seen, turned by `spin` (tenths) about the axis.
 struct View {
     i32 cs, ss, ct, st, cl, sl;
-    void at(i32 spin) {
+    void at(i32 spin, i32 lean) {
         cs = sine(spin + 900); ss = sine(spin);
         ct = sine(kTipTenths + 900); st = sine(kTipTenths);
-        cl = sine(kLeanTenths + 900); sl = sine(kLeanTenths);
+        cl = sine(lean + 900); sl = sine(lean);
     }
     void see(i32 x, i32 y, i32 z, i32& sx, i32& sy, i32& sz) const {
         const i32 xs = (x * cs + z * ss) >> 10, zs = (-x * ss + z * cs) >> 10;
@@ -189,6 +189,8 @@ inline i32 fast_sine(i32 tenths) { return kSine[(tenths * 18641 >> 16) & 1023]; 
 inline i32 fast_cosine(i32 tenths) { return kSine[((tenths * 18641 >> 16) + 256) & 1023]; }
 
 // ---- Shared ----
+inline i32 min_of(i32 a, i32 b) { return a < b ? a : b; }
+inline i32 max_of(i32 a, i32 b) { return a > b ? a : b; }
 inline i32 fs(i32 tenths) { return fast_sine(tenths); }
 inline i32 fc(i32 tenths) { return fast_cosine(tenths); }
 // An angle turning at `rate` tenths a second, `now` (Q10 s) into the screen: tenths,
@@ -231,12 +233,15 @@ i32 envelope(i32 x, i32 shape) {
 // A direction on the unit sphere: x right, y up, z toward us, Q10.
 struct Dir { i32 x, y, z; };
 Dir toward(i32 lat, i32 lon) {
-    const i32 c = fc(lat);
-    return Dir{c * fs(lon) >> 10, fs(lat), c * fc(lon) >> 10};
+    // Tipped toward us by kTipTenths (18 degrees), as Earthshine's globe and the meridians'
+    // View: the north pole shows inside the disc.
+    static const i32 kTipCos = 974, kTipSin = 316;  // cos and sin of 18 degrees, Q10
+    const i32 c = fc(lat), y = fs(lat), z = c * fc(lon) >> 10;
+    return Dir{c * fs(lon) >> 10, (y * kTipCos - z * kTipSin) >> 10, (y * kTipSin + z * kTipCos) >> 10};
 }
 // The globe as a screen draws it: its centre (Q10 px), radius (px) and lean (Q10).
 struct Globe {
-    i32 x, y, r, cl, sl;
+    i32 x, y, r, cl, sl, lean;  // lean in tenths
     Point at(const Dir& d) const { return Point{x + r * ((d.x * cl + d.y * sl) >> 10), y + r * ((d.x * sl - d.y * cl) >> 10)}; }
     // A direction round the back, pulled to the limb: so a region shows only its front.
     Point seen(Dir d) const {
@@ -245,6 +250,11 @@ struct Globe {
             if (h > 0) { d.x = d.x * 1024 / h; d.y = d.y * 1024 / h; }
         }
         return at(d);
+    }
+    // Where the line from a (in front) to b (behind), or back, meets the limb.
+    Point edge(const Dir& a, const Dir& b) const {
+        const i32 t = (a.z << 10) / (a.z - b.z);
+        return seen(Dir{a.x + ((b.x - a.x) * t >> 10), a.y + ((b.y - a.y) * t >> 10), -1});
     }
     // Whether the sun lights it (the day side, as the panel's).
     bool lit(const Dir& d) const {
@@ -257,22 +267,25 @@ struct Globe {
 Globe globe(const DisplayState& state, i32 cx, i32 cy, i32 r, i32 drift) {
     const i32 depth = 380 * static_cast<i32>(root(static_cast<u32>(drift) << 15)) >> 15;
     const i32 lean = kLeanTenths + (depth * fs(state.wobble >> 10) >> 10);
-    return Globe{px(cx), px(cy), r, fc(lean), fs(lean)};
+    return Globe{px(cx), px(cy), r, fc(lean), fs(lean), lean};
 }
 
-// The dashes: lines are drawn as runs of them, each at most 6 px (the artwork's 3 px, scaled).
+// The dashes: lines are drawn as runs of them, each at most 4.5 px (the artwork's 3 px, scaled).
 struct Ink {
     Frame& frame;
     u32 used;
     u32 dots;
 };
-void dash_line(Ink& ink, Point a, Point b, i32 level) {
+void dash_line(Ink& ink, Point a, Point b, i32 level, i32 longest = 4608) {
     const i32 dx = b.x - a.x, dy = b.y - a.y;
     i32 len;
     const Turn t = direction(dx, dy, len);
     if (len < 96) return;
-    const i32 n = (len + 6143) / 6144;
-    const i32 scale = clamp(n == 1 ? len * 341 >> 10 : len / (3 * n), 64, 2 * unit);
+    // Dashes of up to `longest` (Q10 px; 4.5 px: scale up to 1.5), so a line is an even 0.7
+    // to 1 px wide, as Earthshine's meridians; one shorter than 2 px is drawn 2 px long, back
+    // over the line. (Weather's many short contour pieces take up to 6 px, to fit the dashes.)
+    const i32 n = (len + longest - 1) / longest;
+    const i32 scale = clamp(len / (3 * n), 682, longest / 3);
     for (i32 k = 1; k <= n; ++k) {
         if (ink.used >= kSpecks) return;
         const u32 node = kNodeSpecks + ink.used++;
@@ -286,7 +299,8 @@ void grain_dot(Ink& ink, Point p, i32 radius, i32 level) {
     place(ink.frame, kNodeDots + ink.dots++, p.x, p.y, radius / 2, grey(level), fill_and_stroke);  // (the artwork's disc is 2 px)
 }
 // A grain's dot at its envelope e (Q15): 1.3 px and grey 5/15 at rest, up to 2.5 px and white.
-void flash_dot(Ink& ink, Point p, i32 e) { grain_dot(ink, p, 1331 + mul(1229, e), 85 + mul(170, e)); }
+// (At most 0xCD, Earthshine's pointer grey: nothing on the screen is white.)
+void flash_dot(Ink& ink, Point p, i32 e) { grain_dot(ink, p, 1331 + mul(1229, e), 0x64 + mul(0x69, e)); }
 void finish(Ink& ink) {
     for (u32 i = ink.used; i < kSpecks; ++i) hide(ink.frame, kNodeSpecks + i);
     for (u32 i = ink.dots; i < kDots; ++i) hide(ink.frame, kNodeDots + i);
@@ -307,7 +321,7 @@ void disc_path(Frame::path_type& path, i32 r) {
 void draw_globe(DisplayState& state, Frame& frame, i32 cx, i32 cy, i32 r) {
     if (state.day_radius != r) {
         state.day_radius = r;
-        frame.paths[kNodeDay].key = r == kRadius ? 1u : 2u;
+        frame.paths[kNodeDay].key = 1u + static_cast<u32>(r);
         day_side(frame.paths[kNodeDay], px(r), kSunNear, kSunX, kSunY);
     }
     place(frame, kNodeDisc, px(cx), px(cy), px(r) / 32, kShadeNight, fill_and_stroke);
@@ -315,13 +329,19 @@ void draw_globe(DisplayState& state, Frame& frame, i32 cx, i32 cy, i32 r) {
     hide(frame, kNodeAxis);
 }
 void hide_path(Frame& frame, u32 node) { hide(frame, node); }
+// The axis, as Earthshine draws it: through the poles and 6 px past the limb either side,
+// leaning (and nodding with Drift) with the globe.
+void draw_axis(Frame& frame, const Globe& g) {
+    place(frame, kNodeAxis, g.x, g.y, clamp(px(g.r + 6) / kAxisHalf, 64, 2 * unit), grey(kAxisGrey), fill_and_stroke);
+    turn(frame, kNodeAxis, rotation(g.lean));
+}
 
 // The globe's three meridians, their facing halves as thin ribbons (Earthshine's), the
 // globe turned by `spin` (tenths).
-void draw_meridians(Frame& frame, i32 spin) {
+void draw_meridians(Frame& frame, i32 spin, i32 lean, i32 r) {
     View view;
-    view.at(spin);
-    const i32 pixel = 1024 / kRadius;
+    view.at(spin, lean);
+    const i32 pixel = 1024 / r;
     for (u32 m = 0; m < kMeridians; ++m) {
         const Circle c = circle(view, 600 * static_cast<i32>(m));
         i32 len = static_cast<i32>(root(static_cast<u32>(c.az * c.az + c.bz * c.bz)));
@@ -329,12 +349,12 @@ void draw_meridians(Frame& frame, i32 spin) {
         const i32 lx = (c.bz * c.ax - c.az * c.bx) / len, ly = (c.bz * c.ay - c.az * c.by) / len;
         const i32 fx = (c.az * c.ax + c.bz * c.bx) / len, fy = (c.az * c.ay + c.bz * c.by) / len;
         const i32 nlx = notched(lx, pixel), nly = notched(ly, pixel), nfx = notched(fx, pixel), nfy = notched(fy, pixel);
-        const u32 key = 0x20000000u | (1 + (static_cast<u32>(nlx + 2048) << 13 ^ static_cast<u32>(nly + 2048) ^
+        const u32 key = 0x20000000u ^ static_cast<u32>(r) << 24 ^ (1 + (static_cast<u32>(nlx + 2048) << 13 ^ static_cast<u32>(nly + 2048) ^
                                             static_cast<u32>(nfx + 2048) << 19 ^ static_cast<u32>(nfy + 2048) << 6));
         Frame::path_type& path = frame.paths[kNodeMeridians + m];
         if (path.key != key) {
             path.key = key;
-            meridian(path, kRadius, nlx, nly, nfx, nfy);
+            meridian(path, r, nlx, nly, nfx, nfy);
         }
         place(frame, kNodeMeridians + m, px(kCx), px(kCy), unit, grey(kMeridianGrey), fill_and_stroke);
     }
@@ -356,9 +376,11 @@ i32 grain_length(i32 size) { return curve(kSizeMs, size) * 1024 / 1000; }
 // expands, pulled back in as it contracts, sweeping round at 1/r^2 as an orbit does, one turn
 // a cycle (expand and contract run back along the route at the start of each). Droop tips
 // the far side down or up; Drift makes the moon wander. Each grain leaves a dot on the orbit
-// where it began, glowing with its envelope while it sounds, then fading over a cycle. Timing
+// where it began, glowing with its envelope while it sounds, then fading over a turn. Timing
 // as the effect's Spring; on tempo it assumes 120 BPM (the screen is not told the tempo).
-const i32 kSpringX = 240, kSpringY = 126, kSpringR = 44;
+// Kept calm: below 6 s a cycle's lap is compressed, sqrt(cycle x 6 s), at least 1.5 s (the
+// cycle itself still sets the gaps), and a grain within 0.15 s of the last dot leaves none.
+const i32 kOrbitLeast = 6 * unit, kDotLeast = 154;  // Q10 s
 // The cycle, Q10 s: free 0.25 s x 120^shape (to 30 s); on tempo a half beat (0.25 s at
 // 120 BPM) x 2^(8 shape, whole, at most 7: 64 beats).
 i32 spring_cycle(i32 shape, bool synced) {
@@ -419,6 +441,8 @@ i32 spring_envelope(i32 x) {
 }
 
 void spring_screen(DisplayState& state, const Input& input, Frame& frame, i32 dt, bool still) {
+    const i32 R = state.radius;  // the globe's radius (Space), as the other screens'
+    const auto far = [&](i32 px_at_full) { return px_at_full * R / kRadius; };  // a distance that shrinks with the globe
     const i32 activity = q15(input.slots[kActivity]), size = q15(input.slots[kSize]);
     const i32 shape = q15(input.slots[kShape]), drift = q15(input.slots[kDrift]);
     const i32 droop = q15(input.slots[kDroop]);
@@ -430,6 +454,10 @@ void spring_screen(DisplayState& state, const Input& input, Frame& frame, i32 dt
     if (!still) state.spring_phase += static_cast<u32>((dt << 20) / cycle) << 12;
     if (synced && state.spring_phase < before) state.spring_wait = 0;  // a grain on the beat
     const i32 stretch = stretch_at(motion, static_cast<i32>(state.spring_phase >> 17));
+    // The moon's turn as shown, Q10 s: the cycle itself from 6 s up; shorter cycles
+    // compressed, sqrt(cycle x 6 s) (at least 1.5 s), so a smaller cycle is still faster.
+    const i32 turn = cycle >= kOrbitLeast ? cycle : clamp(static_cast<i32>(root(static_cast<u32>(cycle * kOrbitLeast))), 1536, kOrbitLeast);
+    if (!still) state.orbit_shown += static_cast<u32>((dt << 20) / turn) << 12;
 
     // The gap, Q16 seconds: fastest x 2^(open x stretch), as the effect's.
     i32 gap;
@@ -455,11 +483,14 @@ void spring_screen(DisplayState& state, const Input& input, Frame& frame, i32 dt
         state.spring_wait -= dt << 6;
         if (state.spring_wait > gap + gap / 4) state.spring_wait = gap + gap / 4;
         for (u32 guard = 0; state.spring_wait <= 0 && guard < 8; ++guard) {
-            Mark& m = state.marks[state.marks_next];
-            state.marks_next = (state.marks_next + 1) % 48;
-            m.born = now;
-            m.length = static_cast<u16>(clamp(grain_length(size), 1, 65535));
-            m.phase = static_cast<u16>(state.spring_phase >> 16);
+            const Mark& last = state.marks[(state.marks_next + 47) % 48];
+            if (!last.length || static_cast<i32>(now - last.born) >= kDotLeast) {
+                Mark& m = state.marks[state.marks_next];
+                state.marks_next = (state.marks_next + 1) % 48;
+                m.born = now;
+                m.length = static_cast<u16>(clamp(grain_length(size), 1, 65535));
+                m.phase = static_cast<u16>(state.orbit_shown >> 16);
+            }
             const i32 wobble = synced ? 0 : ((static_cast<i32>(next(state.random) & 65535) - 32768) * drift >> 15) / 4;
             state.spring_wait += gap + mul(gap, wobble);
         }
@@ -467,12 +498,12 @@ void spring_screen(DisplayState& state, const Input& input, Frame& frame, i32 dt
 
     // The orbit: as far out as Shape's spring is large; as close in as Activity allows.
     Orbit o;
-    o.g = globe(state, kSpringX, kSpringY, kSpringR, drift);
+    o.g = globe(state, kCx, kCy, R, drift);
     o.motion = motion;
     o.droop = droop;
     o.drift = drift;
-    o.rmax = (kSpringR + 60 + (120 * shape >> 15)) * 16;
-    o.rmin = (kSpringR + 10) * 16 + mul(mul(26 * 16, kOne - activity), 13107 + mul(19661, shape));
+    o.rmax = (R + far(40 + (110 * shape >> 15))) * 16;  // at most 150 px beyond the full-size globe
+    o.rmin = (R + far(10)) * 16 + mul(mul(far(26) * 16, kOne - activity), 13107 + mul(19661, shape));
     if (o.rmax < o.rmin + 96) o.rmax = o.rmin + 96;
     {
         i32 w[65], sum = 0;
@@ -486,26 +517,33 @@ void spring_screen(DisplayState& state, const Input& input, Frame& frame, i32 dt
         sum = raw[64] >> 4;
         for (i32 i = 0; i <= 64; ++i) o.cum[i] = raw[i] * 4096 / (sum > 0 ? sum : 1);
     }
-    const i32 u = route_at(motion, static_cast<i32>(state.spring_phase >> 16), cycle);
-    const i32 a1 = angle_of(now, 2922), a2 = angle_of(now, 7850) + 573, a3 = angle_of(now, 5329) + 1146, a4 = angle_of(now, 10256);
+    const i32 u = route_at(motion, static_cast<i32>(state.orbit_shown >> 16), turn);
+    const i32 a1 = angle_of(now, 974), a2 = angle_of(now, 2617) + 573, a3 = angle_of(now, 1776) + 1146, a4 = angle_of(now, 3419);
     const Orbit::Spot moon = o.at(u, (3932 * fs(a1) >> 10) + (2294 * fs(a2) >> 10), 7 * fs(a3) + 3 * fs(a4));
-    const bool moon_shown = !(moon.behind && length(moon.p.x - o.g.x, moon.p.y - o.g.y) < px(kSpringR + 8));
+    const bool moon_shown = !(moon.behind && length(moon.p.x - o.g.x, moon.p.y - o.g.y) < px(R + 8));
     const auto under_moon = [&](Point p) { return moon_shown && length(p.x - moon.p.x, p.y - moon.p.y) < px(9); };
 
-    draw_globe(state, frame, kSpringX, kSpringY, kSpringR);
+    draw_globe(state, frame, kCx, kCy, R);
     Ink ink{frame, 0, 0};
-    // The meridians: three, turning slowly (0.4 rad a second), their facing halves.
-    const i32 spin = still ? 0 : angle_of(now, 229);
+    draw_axis(frame, o.g);
+    // The meridians: three, still (the moon is the screen's motion), their facing halves.
     for (i32 j = 0; j < 3; ++j) {
-        const i32 aj = spin + 600 * j;
-        if (fc(aj) < 0) continue;
         Point prev{0, 0};
-        for (i32 i = 0; i <= 10; ++i) {
-            const i32 a = -900 + 180 * i;
-            const i32 x = fc(a) * kSpringR * fs(aj) >> 10, y = fs(a) * kSpringR;  // Q10 px, y down
-            const Point p{o.g.x + ((x * o.g.cl - y * o.g.sl) >> 10), o.g.y + ((x * o.g.sl + y * o.g.cl) >> 10)};
-            if (i && !under_moon(p)) dash_line(ink, prev, p, 0x44);
+        Dir last{0, 0, 0};
+        bool was = false;
+        for (i32 i = 0; i <= 12; ++i) {
+            const Dir d = toward(-900 + 150 * i, 600 * j - 600 + (state.spin >> 10));
+            const Point p = o.g.at(d);
+            const bool front = d.z > 0;
+            // A piece crossing the limb is drawn up to the limb, so lines reach the edge.
+            if (i && (was || front) && !under_moon(p)) {
+                if (was && front) dash_line(ink, prev, p, kMeridianGrey);
+                else if (front) dash_line(ink, o.g.edge(d, last), p, kMeridianGrey);
+                else dash_line(ink, prev, o.g.edge(last, d), kMeridianGrey);
+            }
             prev = p;
+            last = d;
+            was = front;
         }
     }
     // The orbit line, faint, its far side hidden where the globe is.
@@ -518,7 +556,7 @@ void spring_screen(DisplayState& state, const Input& input, Frame& frame, i32 dt
         prev = s;
     }
     // The dots: the newest 24, none within 6.5 px of a newer one.
-    const i32 keep = cycle > unit ? cycle : unit;
+    const i32 keep = turn;
     Point placed[24];
     u32 shown = 0;
     for (u32 back = 1; back <= 48 && shown < 24; ++back) {
@@ -526,7 +564,7 @@ void spring_screen(DisplayState& state, const Input& input, Frame& frame, i32 dt
         if (!m.length) continue;
         const i32 age = static_cast<i32>(now - m.born);
         if (age < 0) continue;
-        const i32 u0 = route_at(motion, m.phase, cycle);
+        const i32 u0 = route_at(motion, m.phase, turn);
         const Orbit::Spot start = o.at(u0, 0, 0);
         bool crowded = false;
         for (u32 k = 0; k < shown; ++k) crowded = crowded || length(placed[k].x - start.p.x, placed[k].y - start.p.y) < 6656;
@@ -551,8 +589,13 @@ void spring_screen(DisplayState& state, const Input& input, Frame& frame, i32 dt
         if (dark.key != 3) { dark.key = 3; disc_path(dark, px(8)); }
         place(frame, kNodeMeridians + 1, moon.p.x, moon.p.y, unit, kShadeNight, fill_and_stroke);
         Frame::path_type& light = frame.paths[kNodeMeridians + 2];
-        light.key = next_key(state);
-        day_side(light, px(8), fs(moon.angle) / 2, kSunX, kSunY);
+        // Redrawn only when its lit share changes (a new key every frame redraws it every frame).
+        const i32 phase = fs(moon.angle) / 2;
+        const u32 key = 0x30000000u | static_cast<u32>(phase + 1024);
+        if (light.key != key) {
+            light.key = key;
+            day_side(light, px(8), phase, kSunX, kSunY);
+        }
         place(frame, kNodeMeridians + 2, moon.p.x, moon.p.y, unit, grey(0x88), fill_and_stroke);
     } else {
         hide_path(frame, kNodeMeridians + 1);
@@ -561,15 +604,14 @@ void spring_screen(DisplayState& state, const Input& input, Frame& frame, i32 dt
 }
 
 // ---- Satellite (the effect's Stretch): the Earth's turn is time ----
-// The globe turns with the play point, 120 degrees for each second of the recording: slowed
+// The globe turns with the play point, 30 degrees for each second of the recording: slowed
 // time is a slowly turning Earth, still at Activity 0. A sight fixed 25 degrees north on the
 // meridian facing us is now, the play point. Four satellites, one for each grain voice (a
-// grain starts on each in turn, a quarter of a grain apart), fly over the turning ground at
-// what the stretch is, (1 - Activity^2) of the ground's speed: at full Activity they hang over
-// the sight; lower, they circle the globe, faster the more the sound is stretched. Each flies
-// a great circle through the sight (as seen from its height, so it passes over it on the
-// screen), tilted its own way, and trails the way it has come (as far as it flew over 0.4 s to
-// 2.4 s, by Size). Each flashes with its voice's grain (Shape), flies as high as the pitch, and
+// grain starts on each in turn, a quarter of a grain apart), circle the globe, faster with
+// Activity (15 degrees a second at 0, up to 60 at full), so more Activity always looks like
+// more motion. Each flies a great circle through the sight (as seen from its height, so
+// it passes over it on the screen), tilted its own way, and always trails a line the way it
+// has come (30 to 90 degrees long, by Size). Each glows steadily, swelling a little with its voice's grain (Shape), flies as high as the pitch, and
 // Droop bends its orbit south as the pitch falls (north as it rises), most on the far side.
 // Drift spreads them apart; their speeds differ a little, so they drift in and out of step.
 // When the play point falls 3 s behind it jumps to now, the Earth spinning forward to it over
@@ -581,13 +623,13 @@ Vec unit_vec(i32 x, i32 y, i32 z) {
     return Vec{x * 1024 / len, y * 1024 / len, z * 1024 / len};
 }
 void stretch_screen(DisplayState& state, const Input& input, Frame& frame, i32 dt, bool still) {
+    const i32 R = state.radius;  // the globe's radius (Space)
     const i32 activity = q15(input.slots[kActivity]), size = q15(input.slots[kSize]);
     const i32 shape = q15(input.slots[kShape]), drift = q15(input.slots[kDrift]);
     const i32 droop = q15(input.slots[kDroop]);
     const u32 motion = input.choices[kChoiceMotion] < 6 ? input.choices[kChoiceMotion] : 0;
     const u32 now = state.now;
     const i32 len = grain_length(size);
-    const i32 still_share = kOne - mul(activity, activity);  // the stretch: how far the satellites outrun the ground
     if (!still) {
         state.write += dt;
         state.head += dt * mul(activity, activity) >> 15;
@@ -601,7 +643,8 @@ void stretch_screen(DisplayState& state, const Input& input, Frame& frame, i32 d
         // The grains: one on each voice in turn, a quarter of a grain apart.
         state.sat_phase += static_cast<u32>((dt << 16) / (len > 0 ? len : 1));
         // Each satellite's run over the ground (Q4 tenths), at its own speed (6% apart).
-        const i32 speed = mul(1200 * 16, still_share);  // Q4 tenths a second
+        // More Activity, faster satellites: 15 degrees a second at 0 up to 60 at full.
+        const i32 speed = mul(600 * 16, 8192 + mul(24576, mul(activity, activity)));  // Q4 tenths a second
         for (i32 k = 0; k < 4; ++k) {
             const i32 own = speed + (speed * (2 * k - 3) * 31 >> 11);
             state.sat_run[k] = (state.sat_run[k] + (own * dt >> 10)) % (3600 * 16);
@@ -614,14 +657,15 @@ void stretch_screen(DisplayState& state, const Input& input, Frame& frame, i32 d
     }
     if (!state.leaping) state.shown = state.head;
 
-    const Globe g = globe(state, kCx, kCy, kRadius, drift);
-    draw_globe(state, frame, kCx, kCy, kRadius);
+    const Globe g = globe(state, kCx, kCy, R, drift);
+    draw_globe(state, frame, kCx, kCy, R);
     // The globe turns with the play point (westward as time runs on, so the ground passes under the sight).
-    draw_meridians(frame, still ? 0 : 3600 - angle_of(static_cast<u32>(state.shown + (1 << 26)), 1200));
+    draw_meridians(frame, still ? 0 : (7200 - angle_of(static_cast<u32>(state.shown + (1 << 26)), 300) + (state.spin >> 10)) % 3600, g.lean, R);
+    draw_axis(frame, g);
     Ink ink{frame, 0, 0};
     // The sight: four short ticks along the meridian and the parallel, 5 to 14 degrees out
     // from the play point, with a gap where they would cross.
-    const i32 north = 250;
+    const i32 north = 250 + kTipTenths;  // (25 degrees up the screen, with the globe's tip)
     for (i32 side = 0; side < 4; ++side) {
         const i32 dl = side == 0 ? 1 : side == 1 ? -1 : 0, dn = side == 2 ? 1 : side == 3 ? -1 : 0;
         Point prev{0, 0};
@@ -634,10 +678,9 @@ void stretch_screen(DisplayState& state, const Input& input, Frame& frame, i32 d
     }
     // The pitch: Droop's sway, shaped by Motion (Q15 octaves, + up).
     const i32 bend = mul(droop, stretch_at(motion, state.sway)) * (motion & 1 ? 1 : -1);
-    // The trail: as far as it flew over 0.4 s to 2.4 s (Size), at most 300 degrees.
-    i32 trail = mul(mul(1200, still_share), 13107 + 2 * size);
-    if (trail > 3000) trail = 3000;
-    const i32 height = kRadius * (1208 + (123 * bend >> 15));  // Q10 px: 1.18 to 1.30 radii
+    // The trail: 30 to 90 degrees (Size), whatever the speed.
+    const i32 trail = 300 + (600 * size >> 15);
+    const i32 height = R * (1208 + (123 * bend >> 15));  // Q10 px: 1.18 to 1.30 radii
     // Where on the unit sphere passes over the sight as seen from that height.
     const i32 up = clamp(433 * 1024 / (1208 + (123 * bend >> 15)), 0, 1013);
     const Vec p0{0, up, static_cast<i32>(root(static_cast<u32>(1048576 - up * up)))};
@@ -650,7 +693,7 @@ void stretch_screen(DisplayState& state, const Input& input, Frame& frame, i32 d
     const auto hidden = [&](const Vec& d) {
         if (d.z >= 0) return false;
         const i32 across = static_cast<i32>(root(static_cast<u32>(d.x * d.x + d.y * d.y)));  // Q10
-        return (across * height >> 10) < px(kRadius);
+        return (across * height >> 10) < px(R);
     };
     for (i32 k = 0; k < 4; ++k) {
         const i32 tilt = (2 * k - 3) * 80;  // (k - 1.5) x 16 degrees
@@ -661,7 +704,7 @@ void stretch_screen(DisplayState& state, const Input& input, Frame& frame, i32 d
             return unit_vec((p0.x * c + d0.x * sn + nn.x * o) >> 10, (p0.y * c + d0.y * sn + nn.y * o) >> 10,
                             (p0.z * c + d0.z * sn + nn.z * o) >> 10);
         };
-        const i32 lead = (2 * k - 3) * (20 + (180 * drift >> 15)) + (state.sat_run[k] >> 4);
+        const i32 lead = (2 * k - 3) * (60 + (180 * drift >> 15)) + (state.sat_run[k] >> 4);  // 6 degrees apart at Drift 0
         const u32 xk = (state.sat_phase - static_cast<u32>(k) * 16384u) & 65535u;
         const i32 e = envelope(static_cast<i32>(xk >> 1), shape);
         // Its trail, fading back.
@@ -673,148 +716,210 @@ void stretch_screen(DisplayState& state, const Input& input, Frame& frame, i32 d
                 const Vec d = at(lead - trail + trail * i / 24);
                 const Point p = seen(d);
                 const bool h = hidden(d);
-                const i32 level = ((24 + 5 * i) * (16384 + e / 2) >> 15) * 17 / 24;  // (1 + 5 i/24) x (0.5 + 0.5 e) greys
+                const i32 level = ((24 + 5 * i) * (24576 + e / 8) >> 15) * 17 / 24;  // (1 + 5 i/24) x (0.75 + e/8) greys: barely pulsing
                 if (!h && !prev_hidden && level >= 17) dash_line(ink, prev, p, level);
                 prev = p;
                 prev_hidden = h;
             }
         }
         const Vec d = at(lead);
-        if (!hidden(d)) flash_dot(ink, seen(d), e);
+        if (!hidden(d)) grain_dot(ink, seen(d), 1331 + mul(717, e), 0x78 + mul(0x3c, e));  // a gentle swell with its grain: 1.3 to 2 px, grey 0x78 to 0xB4
     }
     finish(ink);
 }
 
 // ---- Weather (the effect's Cloud) ----
-// Each grain is a pressure system: across, its place in the stereo field (5 degrees either way
-// at Drift 0, 80 at full); up and down, how far back in the recording it came from (4 to 65
-// degrees, by Drift) and its pitch (60 degrees an octave: Droop's sway sweeps the weather north
-// or south). It rises and lingers as it drifts east; Shape sets its character (plucks: sudden,
-// compact, strong, gone in 0.15 s; swells: building over 0.8 s, broad, soft, lingering over a
-// second), Size its reach (4 to 48 degrees). The isobars are the contours of them all over a
-// faint, slowly changing background. While a grain sounds, the isobars at its system's heart
-// flash with its envelope, as the dots do on the other screens. Over the night they are dim
-// grey (higher ones a little brighter); over the day side's grey, light enough to stand out.
-// Three meridians turn slowly beneath.
-const i32 kGrid = 20;
+// A pressure map over a still globe (mockups/weather-options.html, A'). Two kinds of line:
+// the background's long isobars, two levels of a faint, slowly drifting pressure field that
+// wander across the whole globe, and the rings of the pressure systems, one system for each
+// grain. The systems' rings and the long lines bend round each other. Each grain's system
+// rises and lingers as it drifts east (west on reverse): across, its place in the stereo
+// field (5 degrees either way at Drift 0, 80 at full); up and down, how far back in the
+// recording it came from (4 to 34 degrees, by Drift) and its pitch (25 degrees an octave);
+// Shape sets its character (plucks: sudden, compact, gone in 0.15 s; swells: building over
+// 0.8 s, broad, lingering over a second), Size its reach (4 to 48 degrees).
+// The knobs move the map within limits around its look at their defaults: Activity the
+// background's speed (1/3x to 3x) and the systems' drift (0.4x to 2.5x), Size the systems'
+// rings (3 to 7), Shape how quickly the map follows (a pluck snaps in, a swell eases),
+// Drift the background's strength (0.6x to 1.6x), Droop sags the whole map south. The
+// field is eased toward what it should be every frame, so nothing pops; no flashes.
+const i32 kGrid = 24;
+const i32 kField = (kGrid + 1) * (kGrid + 1);
+// Each Pitch set's intervals as latitudes (tenths, 25 degrees an octave, as fx.cpp's
+// kSets), and which play backwards (their systems drift west).
+const i16 kPitchLat[8][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, -250, 0, -250}, {0, 250, 0, 250},
+                             {0, 146, -250, 146}, {-250, 0, 250, 0}, {0, 0, 0, 0}, {0, 250, 396, 500}};
+const u8 kPitchBackward[8] = {0, 0, 0, 0, 0, 0, 10, 0};  // reverse: its second and fourth
+// 2^x for x Q15 (|x| at most 2), Q15.
+i32 exp2_q15(i32 x) {
+    const i32 whole = x >> 15, f = x & 32767;
+    const i32 part = 32768 + (f * (21512 + (f * 11256 >> 15)) >> 15);
+    return whole >= 0 ? part << whole : part >> -whole;
+}
+const i32 kLog2Of3 = 51937, kLog2Of2_5 = 43317;  // Q15
+enum { kEaseBackground, kEaseDrift, kEaseRings, kEaseSmooth, kEaseAmount, kEaseSag };
 void cloud_screen(DisplayState& state, const Input& input, Frame& frame, i32 dt, bool still) {
+    const i32 R = state.radius;  // the globe's radius (Space)
     const i32 activity = q15(input.slots[kActivity]), size = q15(input.slots[kSize]);
     const i32 shape = q15(input.slots[kShape]), drift = q15(input.slots[kDrift]);
     const i32 droop = q15(input.slots[kDroop]);
-    const u32 motion = input.choices[kChoiceMotion] < 6 ? input.choices[kChoiceMotion] : 0;
+    const u32 pitch = static_cast<u32>(clamp(q15(input.slots[kPitch]) * 8 >> 15, 0, 7));
     const u32 now = state.now;
-    const Globe g = globe(state, kCx, kCy, kRadius, drift);
+    const Globe g = globe(state, kCx, kCy, R, drift);  // nodding with Drift, as every screen
+    // cloud_turn: 0 until under way (snap to the knobs and the field), then 1, 2, 3 in turn:
+    // the field the map should show is worked out on 1 only, and eased toward every frame.
+    const bool primed = state.cloud_turn != 0;
+    const bool refresh = !primed || state.cloud_turn == 1;
+    state.cloud_turn = primed ? state.cloud_turn % 3 + 1 : 1;
+
+    // The knobs' looks, eased over about 0.2 s (0.075 s a step).
+    {
+        const i32 a2 = 2 * (activity - 16384), s2 = 2 * (shape - 16384);
+        i32 target[6];
+        target[kEaseBackground] = 9830 * (exp2_q15(a2 * kLog2Of3 >> 15) >> 4) >> 11;  // Q15: 0.3 x 3^(2a)
+        target[kEaseDrift] = 110 * exp2_q15(a2 * kLog2Of2_5 >> 15) >> 15;           // tenths a second: 11 x 2.5^(2a)
+        target[kEaseRings] = clamp(1280 + (5 * (size - 16384) >> 7), 256, 1792);      // Q8: 5 + 5 (size - 0.5)
+        target[kEaseSmooth] = 205 * exp2_q15(s2 * kLog2Of3 >> 15) >> 15;           // Q10 s: 0.2 x 3^(2 (shape - 0.5))
+        target[kEaseAmount] = clamp(32768 + mul(drift - 9830, 45875), 11469, 52429);  // Q15: 1 + 1.4 (drift - 0.3)
+        target[kEaseSag] = 614 * droop >> 15;                                        // Q10 of the radius: 0.6 droop
+        const i32 k = primed ? kOne - decay(dt * 1024 / 77) : kOne;
+        for (u32 i = 0; i < 6; ++i) state.eased[i] += mul(target[i] - state.eased[i], k);
+    }
+    const i32 rings = clamp((state.eased[kEaseRings] + 128) >> 8, 1, 7);
 
     // Imagined grains: Activity^2 x 60 a second.
     if (!still) {
         state.due += mul(mul(activity, activity), 61440) * dt >> 10;
         if (state.due > 4 * unit) state.due = 4 * unit;
-        const i32 bend = mul(droop, stretch_at(motion, state.sway)) * (motion & 1 ? 1 : -1);
+        state.bg_time += static_cast<u32>(dt * state.eased[kEaseBackground] >> 10);  // Q15 s
         while (state.due >= unit) {
             state.due -= unit;
             const u32 r = next(state.random);
             System& s = state.systems[state.systems_next];
             state.systems_next = (state.systems_next + 1) % 16;
-            const i32 back = static_cast<i32>(r & 32767), pan = static_cast<i32>((r >> 15) & 65535) - 32768;
-            s.lat = static_cast<opxy::i16>(clamp(((2 * back - kOne) * (40 + (610 * drift >> 15)) >> 15) + (bend * 600 >> 15), -850, 850));
-            s.lon = static_cast<opxy::i16>(pan * (50 + (750 * drift >> 15)) >> 15);
+            s.back = static_cast<i16>(static_cast<i32>(r & 32767) * 2 - 32768);
+            s.pan = static_cast<i16>(static_cast<i32>((r >> 15) & 65535) - 32768);
             s.born = now;
             s.length = static_cast<u16>(clamp(grain_length(size), 1, 65535));
             const u32 r2 = next(state.random);
-            s.tilt = static_cast<opxy::i16>(static_cast<i32>(r2 & 1023) * 688 / 1024 - 344);
+            s.tilt = static_cast<i16>(static_cast<i32>(r2 & 1023) * 688 / 1024 - 344);
             s.stretch = static_cast<u16>(1229 + (static_cast<i32>((r2 >> 10) & 1023) * 1331 >> 10));
+            const u32 pick = (r2 >> 20) & 3;
+            s.pitch_lat = kPitchLat[pitch][pick];
+            s.backward = static_cast<u16>((kPitchBackward[pitch] >> pick) & 1);
         }
     }
 
-    // Each system now: its centre (Q4 px from the globe's), strength (Q15) and reach.
-    struct Live { i32 x, y, w, reach, per_reach, c, s, el, per_el, e; };
-    Live live[12];
+    // Each system now: its centre (Q4 px from the globe's), strength (Q15) and reach; the
+    // strongest twelve, so none pops in when an older one fades.
+    struct Live { i32 x, y, w, reach, per_reach, c, s, el, per_el; };
+    Live live[16];
     u32 count = 0;
     const i32 rise = 10 + mul(819, mul(shape, shape));               // Q10 s: 0.01 + 0.8 shape^2
     const i32 lasting = 154 + mul(1229, shape);                       // Q10 s: 0.15 + 1.2 shape
     const i32 strength = 58982 - mul(36045, shape);                   // Q15: 1.8 - 1.1 shape
+    const i32 spread_lat = 40 + (300 * drift >> 15), spread_lon = 50 + (750 * drift >> 15);  // tenths
+    const i32 sag_lat = 250 * droop >> 15;
     for (const System& s : state.systems) {
-        if (!s.length || count >= 12) continue;
+        if (!s.length) continue;
         const i32 age = static_cast<i32>(now - s.born);
         if (age < 0) continue;
         const i32 up = age < rise ? smooth((age << 15) / rise) : kOne;
         const i32 w = mul(mul(strength, up), decay(age > rise ? (age - rise) * 1024 / lasting : 0));
         if (w < 328) continue;
-        const Dir d = toward(s.lat, s.lon + (age * 220 >> 10));        // drifting east, 22 degrees a second
+        const i32 travel = age * state.eased[kEaseDrift] >> 10;
+        const i32 lat = clamp((s.back * spread_lat >> 15) + s.pitch_lat - sag_lat, -850, 850);
+        const Dir d = toward(lat, (s.pan * spread_lon >> 15) + (s.backward ? -travel : travel));
         if (d.z < 0) continue;
         const Point p = g.at(d);
         const i32 frac = clamp(s.length * 1000 / 1024 * 32768 / 1200, 0, kOne);
         const i32 reach = mul((4 << 4) + (44 << 4) * static_cast<i32>(root(static_cast<u32>(frac) << 15)) / 32768, 22938 + mul(19661, shape));  // Q4 degrees: (4 + 44 sqrt(length / 1.2 s)) x (0.7 + 0.6 shape)
         const i32 reach_px = reach * 1100 >> 10;                       // Q4 px (63 px a radian)
         const i32 rp = reach_px > 16 ? reach_px : 16;
-        const i32 e = age < s.length ? envelope((age << 15) / s.length, shape) : 0;  // its grain, sounding
         live[count++] = Live{(p.x - g.x) >> 6, (p.y - g.y) >> 6, w, rp, (1 << 20) / rp,
-                             fc(s.tilt), fs(s.tilt), s.stretch, (1 << 20) / s.stretch, e};
+                             fc(s.tilt), fs(s.tilt), s.stretch, (1 << 20) / s.stretch};
+    }
+    while (count > 12) {
+        u32 weakest = 0;
+        for (u32 k = 1; k < count; ++k)
+            if (live[k].w < live[weakest].w) weakest = k;
+        live[weakest] = live[--count];
     }
 
-    // The field over a grid across the disc (5.25 px), Q12.
-    i32* field = state.field;
-    const i32 step16 = 2 * kRadius * 16 / kGrid;
-    const i32 t1 = angle_of(now, 23), t2 = angle_of(now, 34), t3 = angle_of(now, 52);
-    // The work is split across two frames: the field on one, the isobars from it on the next
-    // (the dashes keep their places between), so neither frame carries both.
-    state.cloud_turn ^= 1u;
-    const bool compute = state.cloud_turn != 0;
-    // The background first, everywhere (the whole globe's pressure, slowly changing).
-    if (compute) {
-    const i32 inside_q4 = kRadius * 16 * 63 / 64;
+    // The field the map should show, over a grid across the disc (5.25 px), Q12, every third
+    // frame; then the shown field eased toward it every frame (Shape's smoothing).
+    i16* target = state.field_target;
+    const i32 inside = R * 16, per_r = (1 << 20) / inside;
+    const i32 step16 = 2 * R * 16 / kGrid;
+    if (refresh) {
+    const u32 bg_now = state.bg_time >> 5;  // Q10 s
+    const i32 t1 = angle_of(bg_now, 23), t2 = angle_of(bg_now, 34), t3 = angle_of(bg_now, 52);
+    const i32 amount = state.eased[kEaseAmount], sag = state.eased[kEaseSag];
+    const i32 inside_q4 = R * 16 * 63 / 64;
     for (i32 j = 0; j <= kGrid; ++j)
         for (i32 i = 0; i <= kGrid; ++i) {
-            i32 x = -kRadius * 16 + i * step16, y = -kRadius * 16 + j * step16;  // Q4 px
+            i32 x = -R * 16 + i * step16, y = -R * 16 + j * step16;  // Q4 px
             if (x * x + y * y > inside_q4 * inside_q4) {  // off the disc: the value just inside its edge
                 const i32 rr = length(x << 6, y << 6) >> 6;
                 x = x * inside_q4 / rr;
                 y = y * inside_q4 / rr;
             }
-            const i32 u = x * 1040 >> 10, w = -y * 1040 >> 10;  // Q10 of the radius (1/63/16), y up
-            // (Faint, 40% of the 0.22 / 0.15 / 0.08 it was: the grains' systems are what matters.)
-            field[j * (kGrid + 1) + i] = 2048 + ((360 * fs(((u * 802 + w * 631) >> 10) + t1) + 246 * fs(((w * 1318 - u * 917) >> 10) - t2 + 630) +
-                                                 131 * fs(((u * 2120 + w * 1662) >> 10) + t3 + 1146)) >> 10);
+            const i32 u = x * per_r >> 10, w = (-y * per_r >> 10) + sag;  // Q10 of the radius, y up
+            const i32 wave = (360 * fs(((u * 802 + w * 631) >> 10) + t1) + 246 * fs(((w * 1318 - u * 917) >> 10) - t2 + 630) +
+                              131 * fs(((u * 2120 + w * 1662) >> 10) + t3 + 1146)) >> 10;
+            target[j * (kGrid + 1) + i] = static_cast<i16>(2048 + mul(wave, amount));
         }
-    // Then each system, over the grid points within three of its reaches (stretched).
     for (u32 k = 0; k < count; ++k) {
         const Live& s = live[k];
         const i32 span = s.reach * 7 / 2;  // (beyond e^-5 of it, nothing worth drawing)
-        const i32 i0 = clamp((s.x - span + kRadius * 16) / step16, 0, kGrid), i1 = clamp((s.x + span + kRadius * 16) / step16 + 1, 0, kGrid);
-        const i32 j0 = clamp((s.y - span + kRadius * 16) / step16, 0, kGrid), j1 = clamp((s.y + span + kRadius * 16) / step16 + 1, 0, kGrid);
+        const i32 i0 = clamp((s.x - span + R * 16) / step16, 0, kGrid), i1 = clamp((s.x + span + R * 16) / step16 + 1, 0, kGrid);
+        const i32 j0 = clamp((s.y - span + R * 16) / step16, 0, kGrid), j1 = clamp((s.y + span + R * 16) / step16 + 1, 0, kGrid);
         for (i32 j = j0; j <= j1; ++j)
             for (i32 i = i0; i <= i1; ++i) {
-                const i32 dx = -kRadius * 16 + i * step16 - s.x, dy = -kRadius * 16 + j * step16 - s.y;
+                const i32 dx = -R * 16 + i * step16 - s.x, dy = -R * 16 + j * step16 - s.y;
                 const i32 a = (dx * s.c + dy * s.s) >> 10, b = (-dx * s.s + dy * s.c) >> 10;
                 const i32 an = a * s.per_reach >> 10, bn = b * s.per_reach >> 10;  // Q10 reaches
                 if (absolute(an) > 6000 || absolute(bn) > 6000) continue;
                 const i32 e = ((an * an >> 10) * s.per_el >> 10) + ((bn * bn >> 10) * s.el >> 10);
                 if (e >= 5 * unit) continue;
-                field[j * (kGrid + 1) + i] += mul(s.w, decay(e)) >> 3;
+                i16& v = target[j * (kGrid + 1) + i];
+                v = static_cast<i16>(clamp(v + (mul(s.w, decay(e)) >> 3), -32768, 32767));
             }
     }
     }
+    i16* field = state.field;
+    const i32 ease = primed && state.eased[kEaseSmooth] > 0 ? kOne - decay(dt * 1024 / state.eased[kEaseSmooth]) : kOne;
     i32 top = 0;
-    for (i32 k = 0; k < (kGrid + 1) * (kGrid + 1); ++k)
+    for (i32 k = 0; k < kField; ++k) {
+        field[k] = static_cast<i16>(field[k] + mul(target[k] - field[k], ease));
         if (field[k] > top) top = field[k];
+    }
 
-    draw_globe(state, frame, kCx, kCy, kRadius);
-    // The meridians beneath, turning slowly (Earthshine's).
-    draw_meridians(frame, still ? 0 : angle_of(now, 229));
+    draw_globe(state, frame, kCx, kCy, R);
+    draw_meridians(frame, state.spin >> 10, g.lean, R);  // the Earth's turn beneath the weather
+    draw_axis(frame, g);
 
-    // The isobars: every 0.15 from 0.12 up through the highest (at most 8 levels, spaced
-    // wider when systems pile up), by marching squares.
-    if (compute) return;
+    // The isobars: the background's two long ones, then each system's rings every 0.15 (or
+    // wider when they pile up) from 0.75, by marching squares.
+    i32 levels[2 + 7];
+    u32 level_count = 0;
+    levels[level_count++] = 1802;  // 0.44
+    levels[level_count++] = 2294;  // 0.56
+    const i32 from = 3072, spacing = (top - from) / rings > 614 ? (top - from) / rings : 614;
+    for (i32 n = 0, level = from; n < rings && level < top; ++n, level += spacing) levels[level_count++] = level;
     Ink ink{frame, 0, 0};
-    const i32 spacing = (top - 491) / 8 > 614 ? (top - 491) / 8 : 614;
-    const i32 inside = kRadius * 16;
-    for (i32 level = 491; level < top && ink.used < kSpecks; level += spacing) {
-        const i32 high = clamp((level - 4096) << 3, 0, kOne);  // Q15: how far above 1, up to 1
-        const i32 dark = 51 + (34 * high >> 15);                // greys 3 to 5 (x 17)
-        for (i32 j = 0; j < kGrid; ++j)
-            for (i32 i = 0; i < kGrid; ++i) {
-                const i32 f00 = field[j * (kGrid + 1) + i], f10 = field[j * (kGrid + 1) + i + 1];
-                const i32 f11 = field[(j + 1) * (kGrid + 1) + i + 1], f01 = field[(j + 1) * (kGrid + 1) + i];
+    // Each cell, at the levels between its corners' lowest and highest (most cross none).
+    for (i32 j = 0; j < kGrid; ++j)
+        for (i32 i = 0; i < kGrid; ++i) {
+            const i32 f00 = field[j * (kGrid + 1) + i], f10 = field[j * (kGrid + 1) + i + 1];
+            const i32 f11 = field[(j + 1) * (kGrid + 1) + i + 1], f01 = field[(j + 1) * (kGrid + 1) + i];
+            const i32 lo = min_of(min_of(f00, f10), min_of(f11, f01)), hi = max_of(max_of(f00, f10), max_of(f11, f01));
+            for (u32 li = 0; li < level_count && ink.used < kSpecks; ++li) {
+                const i32 level = levels[li];
+                if (level < lo || level >= hi) continue;
+                const i32 high = clamp((level - 4096) << 3, 0, kOne);  // Q15: how far above 1, up to 1
+                const i32 dark = 29 + (21 * high >> 15);                // night: 0x1D..0x32, fainter than the meridians
+                const i32 day = 87 - (12 * high >> 15);                 // crescent: 0x57..0x4B, fainter than the crescent and meridians
                 const u32 c = (f00 > level ? 8u : 0u) | (f10 > level ? 4u : 0u) | (f11 > level ? 2u : 0u) | (f01 > level ? 1u : 0u);
                 if (c == 0 || c == 15) continue;
                 // An edge's crossing: (i0, j0) to (i1, j1), Q4 px from the centre.
@@ -836,28 +941,13 @@ void cloud_screen(DisplayState& state, const Input& input, Frame& frame, i32 dt,
                     if (q > inside * inside) continue;  // on the globe only
                     // Lit on the day side's own edge (the terminator's half ellipse): with p toward the
                     // sun and w across it, p > -sz sqrt(1 - w^2) (sz < 0), compared squared.
-                    const i32 X = mx * 1040 >> 10, Y = -my * 1040 >> 10;  // Q10 of the radius
+                    const i32 X = mx * per_r >> 10, Y = -my * per_r >> 10;  // Q10 of the radius
                     const i32 side = (X * kSunX + Y * kSunY) >> 10, across = (Y * kSunX - X * kSunY) >> 10;
                     const i32 ww = 1048576 - across * across;
                     const bool lit = side > 0 && side * side > (ww >> 10) * (kSunNear * kSunNear >> 10);
-                    // The flash: how near the heart of a system whose grain sounds, by its envelope.
-                    i32 flash = 0;
-                    for (u32 n2 = 0; n2 < count; ++n2) {
-                        const Live& s = live[n2];
-                        if (s.e <= 0) continue;
-                        const i32 dx = mx - s.x, dy = my - s.y;
-                        const i32 a = (dx * s.c + dy * s.s) >> 10, b = (-dx * s.s + dy * s.c) >> 10;
-                        const i32 an = a * s.per_reach >> 10, bn = b * s.per_reach >> 10;
-                        if (absolute(an) > 3000 || absolute(bn) > 3000) continue;
-                        const i32 near4 = 4 * (((an * an >> 10) * s.per_el >> 10) + ((bn * bn >> 10) * s.el >> 10));  // (its pull)^4
-                        const i32 f = mul(s.e, decay(near4));
-                        if (f > flash) flash = f;
-                    }
-                    flash = flash + (flash * 3 >> 3) > kOne ? kOne : flash + (flash * 3 >> 3);  // x 1.3, at most 1
-                    // Night: dim grey up to 13 as it flashes; day: grey 10 up to white.
-                    const i32 level_grey = lit ? 170 + (85 * flash >> 15) : dark + ((221 - dark) * flash >> 15);
+                    // Both sides stay fainter than the meridians and darker than the crescent (kDayGrey).
                     dash_line(ink, Point{g.x + (e[k].x << 6), g.y + (e[k].y << 6)}, Point{g.x + (e[k + 1].x << 6), g.y + (e[k + 1].y << 6)},
-                              level_grey);
+                              lit ? day : dark, 6144);
                 }
             }
     }
@@ -865,24 +955,42 @@ void cloud_screen(DisplayState& state, const Input& input, Frame& frame, i32 dt,
 }
 
 // ---- Plates (the effect's Slice): the globe broken into plates ----
-// Meridians and the equator cut the turning globe into sixteen plates, eight round the top and
-// eight round the bottom. Each slice the sound plays lifts a plate facing us out of the globe
-// (about 5 px at most), leaving a dark gap, its edge flashing with the slice's envelope (Shape)
-// up to white, as the dots do on the other screens: the next plate on when the sound steps on
+// Meridians, the equator and 50 degrees south cut the globe into sixteen plates, eight round
+// the top and eight round the bottom (down to 50 degrees south: the cap below stays put); it
+// turns slowly with Activity. Each slice the sound plays lifts a plate wholly facing us out of
+// the globe (about 10 px at most, less on a smaller globe), leaving a dark gap. The plate keeps the globe's colours
+// (night, and its share of the day side), its edge brightening with the slice's
+// envelope (Shape) up to Earthshine's pointer grey: the next plate on when the sound steps on
 // to the next slice, any with Drift's jumps. Activity drives the screen as it drives the
-// sound: the globe turns faster (6 degrees a second at 0 to 72 at full), each plate is out at
-// least 0.35 s at 0 down to 0.07 s at full (so short slices are seen) and lifts a little less,
-// and the next is taken after 0.18 s down to 0.025 s; faster than that, the screen shows every
-// second or third. One plate at a time.
+// sound, within calm limits: each plate is out at least 0.7 s at 0 down to 0.3 s at full and
+// lifts a little less, and the next is taken no sooner than that; faster slices are skipped.
+// One plate at a time.
+const i32 kPlateSouth = 500;  // the lower plates end 50 degrees south (tenths)
 void slice_screen(DisplayState& state, const Input& input, Frame& frame, i32 dt, bool still) {
+    const i32 R = state.radius;  // the globe's radius (Space)
     const i32 activity = q15(input.slots[kActivity]), size = q15(input.slots[kSize]);
     const i32 shape = q15(input.slots[kShape]), drift = q15(input.slots[kDrift]);
     const u32 now = state.now;
-    Globe g = globe(state, kCx, kCy, kRadius, drift);
-    const i32 visible_least = 358 - mul(287, activity), pace = 184 - mul(159, activity);  // Q10 s
-    if (!still) state.plate_spin = (state.plate_spin + dt * (60 + mul(660, mul(activity, activity)))) % (3600 << 10);
-    const i32 spin = still ? 0 : state.plate_spin >> 10;
-    const auto facing = [&](u32 piece) { return fc(static_cast<i32>(piece % 8) * 450 + 225 + spin) > 358; };
+    Globe g = globe(state, kCx, kCy, R, drift);
+    const i32 visible_least = 717 - mul(410, activity), pace = visible_least;  // Q10 s
+    // Plates alone also turns slowly while slices play, 3 degrees a second at Activity 0 to
+    // 15 at full: its one motion is the lifting plate, and the turn shows the plates as a
+    // solid. On top of Pitch's and Drift's turn (display()).
+    if (!still) state.plate_spin = (state.plate_spin + dt * (30 + mul(120, mul(activity, activity)))) % (3600 << 10);
+    const i32 spin = ((state.spin + state.plate_spin) >> 10) % 3600;
+    // Whether all of a plate faces us: its corners, edges' middles and middle all in front.
+    // A plate reaching round the back would show its hidden part squashed onto the limb, an
+    // arc that lifts out past the globe's edge. (The globe's tip puts the south pole round
+    // the back, so the lower plates end at kPlateSouth, where a cut parallels the equator:
+    // the cap below it stays put.)
+    const auto facing = [&](u32 piece) {
+        const i32 col = static_cast<i32>(piece % 8), row = static_cast<i32>(piece / 8);
+        const i32 a = col * 450 + spin, top = row ? 0 : 900, bottom = row ? -kPlateSouth : 0;
+        for (i32 i = 0; i <= 2; ++i)
+            for (i32 j = 0; j <= 2; ++j)
+                if (toward(bottom + (top - bottom) * i / 2, a + 225 * j).z < 31) return false;
+        return true;
+    };
 
     // Imagined slices: one every 0.6 s / 16^Activity (none under 1%).
     if (!still && activity >= 328) {
@@ -901,6 +1009,7 @@ void slice_screen(DisplayState& state, const Input& input, Frame& frame, i32 dt,
             if (state.slice_shown && shown_for < pace && shown_for < vis) continue;
             u32 piece = jump ? (r >> 20) % 16 : (state.piece + 1) % 16;
             for (u32 n = 0; n < 16 && !facing(piece); ++n) piece = (piece + 1) % 16;
+            if (!facing(piece)) continue;  // none faces us wholly just now: this slice isn't shown
             state.piece = piece;
             state.slice_born = now;
             state.slice_length = grain_length(size) < 512 ? grain_length(size) : 512;
@@ -913,9 +1022,12 @@ void slice_screen(DisplayState& state, const Input& input, Frame& frame, i32 dt,
         const i32 x = static_cast<i32>(now - state.slice_born) * 32768 / vis;
         e = envelope(x, shape);
         if (x >= kOne) state.slice_shown = 0;
+        // Turned (Pitch, Drift) until part of it is round the back: it settles home now.
+        if (!facing(state.piece)) { state.slice_shown = 0; e = 0; }
     }
 
-    draw_globe(state, frame, kCx, kCy, kRadius);
+    draw_globe(state, frame, kCx, kCy, R);
+    draw_axis(frame, g);
     // The piece out: its outline (64 points: up one meridian, along its top, down the other,
     // back along its bottom), the gap where it was and the piece lifted out onto a slightly
     // bigger globe and pushed along its own outward direction.
@@ -923,12 +1035,13 @@ void slice_screen(DisplayState& state, const Input& input, Frame& frame, i32 dt,
     bool out = e >= 3277;
     if (out) {
         const i32 col = static_cast<i32>(state.piece % 8), row = static_cast<i32>(state.piece / 8);
-        const i32 a = col * 450 + spin, b = a + 450, top = row ? 0 : 900, bottom = row ? -900 : 0;
+        const i32 a = col * 450 + spin, b = a + 450, top = row ? 0 : 900, bottom = row ? -kPlateSouth : 0;
         Frame::path_type& gap = frame.paths[kNodeMeridians];
         Frame::path_type& piece = frame.paths[kNodeMeridians + 1];
         gap.key = next_key(state);
         piece.key = next_key(state);
         const i32 limit = path_extent * unit;
+        i32 sunward[64];  // how much each outline point faces the sun, Q10: > 0 is day
         for (i32 k = 0; k < 64; ++k) {
             const i32 side = k / 16, s = k % 16;
             i32 lat, lon;
@@ -936,23 +1049,54 @@ void slice_screen(DisplayState& state, const Input& input, Frame& frame, i32 dt,
             else if (side == 1) { lat = top; lon = a + 450 * s / 16; }
             else if (side == 2) { lat = top - (top - bottom) * s / 16; lon = b; }
             else { lat = bottom; lon = b - 450 * s / 16; }
-            const Point p = g.seen(toward(lat, lon));
+            const Dir d = toward(lat, lon);
+            const Point p = g.seen(d);
+            sunward[k] = (((d.x * g.cl + d.y * g.sl) >> 10) * kSunX + ((d.y * g.cl - d.x * g.sl) >> 10) * kSunY + d.z * kSunNear) >> 10;
             gap.points[k] = piece.points[k] = Point{clamp(p.x - g.x, -limit, limit), clamp(p.y - g.y, -limit, limit)};
         }
         const Dir mid = toward((top + bottom) / 2, a + 225);
         const i32 lifted_by = mul(e, kOne - mul(13107, activity));  // a little less at high Activity
-        const i32 scale = unit + (lifted_by * 2560 / kRadius >> 15);   // onto a globe 2.5 px bigger
-        const i32 push = 4 * lifted_by >> 5;                           // and 4 px out, Q10 px
+        const i32 scale = unit + (lifted_by * 5120 / kRadius >> 15);  // onto a globe 5 px bigger (at full size)
+        const i32 push = (8 * lifted_by >> 5) * R / kRadius;           // and 8 px out (at full size), Q10 px
         const i32 ox = ((mid.x * g.cl + mid.y * g.sl) >> 10) * push >> 10, oy = ((mid.x * g.sl - mid.y * g.cl) >> 10) * push >> 10;
         for (i32 k = 0; k < 64; ++k)
             lifted[k] = Point{g.x + ox + (piece.points[k].x * scale >> 10), g.y + oy + (piece.points[k].y * scale >> 10)};
         place(frame, kNodeMeridians, g.x, g.y, unit, kShadeNight, fill_and_stroke);
         place(frame, kNodeMeridians + 1, g.x + ox, g.y + oy, scale, e > 19661 ? kShadeEdge : e > 9830 ? kShadeEdgeMid : kShadeEdgeDim, fill_and_stroke);
+        // The plate keeps the globe's colours: night (its fill) and, over it, its share of the
+        // day side, lit by the same sun, a pixel in from its edge so the edge still shows. (Only
+        // wholly facing plates lift, so every outline point is in front.)
+        Point cut[130];  // 64 points and at most one crossing per edge
+        i32 n = 0;
+        for (i32 k = 0, j = 63; k < 64; j = k++) {
+            const bool in = sunward[k] > 0, was = sunward[j] > 0;
+            if (in != was) {
+                const i32 t = (sunward[j] << 10) / (sunward[j] - sunward[k]);
+                if (n < 130) cut[n++] = Point{piece.points[j].x + ((piece.points[k].x - piece.points[j].x) * t >> 10),
+                                              piece.points[j].y + ((piece.points[k].y - piece.points[j].y) * t >> 10)};
+            }
+            if (in && n < 130) cut[n++] = piece.points[k];
+        }
+        if (n >= 3) {
+            i32 mx = 0, my = 0;
+            for (i32 k = 0; k < n; ++k) { mx += cut[k].x / n; my += cut[k].y / n; }
+            Frame::path_type& light = frame.paths[kNodeMeridians + 2];
+            light.key = next_key(state);
+            for (i32 k = 0; k < 64; ++k) {
+                const Point q = cut[n <= 64 ? (k < n ? k : n - 1) : k * n / 64];
+                const i32 dx = q.x - mx, dy = q.y - my, far = length(dx, dy);
+                const i32 in = far > 2048 ? 1024 : far / 2;  // a pixel in (less on a sliver), Q10 px
+                light.points[k] = far > 0 ? Point{q.x - dx * in / far, q.y - dy * in / far} : q;  // (|dx| <= 64 px: fits)
+            }
+            place(frame, kNodeMeridians + 2, g.x + ox, g.y + oy, scale, grey(kDayGrey), fill_and_stroke);
+        } else {
+            hide_path(frame, kNodeMeridians + 2);
+        }
     } else {
         hide_path(frame, kNodeMeridians);
         hide_path(frame, kNodeMeridians + 1);
+        hide_path(frame, kNodeMeridians + 2);
     }
-    hide_path(frame, kNodeMeridians + 2);
     // Whether a point lies on the lifted piece (its cuts are hidden by it).
     const auto covered = [&](Point p) {
         if (!out) return false;
@@ -964,29 +1108,53 @@ void slice_screen(DisplayState& state, const Input& input, Frame& frame, i32 dt,
         }
         return in;
     };
-    // The cuts: eight meridians and the equator, their facing halves.
+    // The cuts: eight meridians, the equator and 50 degrees south, their facing halves, each stopping exactly at
+    // the lifted plate's edge (found by halving), so no line crosses the plate or flickers
+    // as it rises.
     Ink ink{frame, 0, 0};
+    const auto cut_line = [&](Point a, Point b) {
+        const bool ca = covered(a), cb = covered(b);
+        if (ca && cb) return;
+        if (!ca && !cb) { dash_line(ink, a, b, kMeridianGrey); return; }
+        Point in = ca ? a : b, open = ca ? b : a;  // the covered end and the open one
+        for (u32 k = 0; k < 7; ++k) {
+            const Point m{(in.x + open.x) / 2, (in.y + open.y) / 2};
+            if (covered(m)) in = m; else open = m;
+        }
+        if (ca) dash_line(ink, open, b, kMeridianGrey);  // a is under the plate: from its edge on to b
+        else dash_line(ink, a, open, kMeridianGrey);      // b is: from a up to the edge
+    };
     for (i32 c = 0; c < 8; ++c) {
         Point prev{0, 0};
+        Dir last{0, 0, 0};
         bool was = false;
         for (i32 i = 0; i <= 18; ++i) {
             const Dir d = toward(-900 + 100 * i, c * 450 + spin);
             const Point p = g.at(d);
             const bool front = d.z > 0;
-            if (was && front && !covered(p)) dash_line(ink, prev, p, 0x44);
+            // A piece crossing the limb is drawn up to the limb, so lines reach the edge.
+            if (was && front) cut_line(prev, p);
+            else if (was) cut_line(prev, g.edge(last, d));
+            else if (front && i) cut_line(g.edge(d, last), p);
             prev = p;
+            last = d;
             was = front;
         }
     }
-    {
+    for (i32 lat = 0; lat >= -kPlateSouth; lat -= kPlateSouth) {  // the equator and 50 degrees south
         Point prev{0, 0};
+        Dir last{0, 0, 0};
         bool was = false;
         for (i32 i = 0; i <= 48; ++i) {
-            const Dir d = toward(0, i * 75);
+            const Dir d = toward(lat, i * 75);
             const Point p = g.at(d);
             const bool front = d.z > 0;
-            if (was && front && !covered(p)) dash_line(ink, prev, p, 0x44);
+            // A piece crossing the limb is drawn up to the limb, so lines reach the edge.
+            if (was && front) cut_line(prev, p);
+            else if (was) cut_line(prev, g.edge(last, d));
+            else if (front && i) cut_line(g.edge(d, last), p);
             prev = p;
+            last = d;
             was = front;
         }
     }
@@ -1009,17 +1177,27 @@ void display(DisplayState& state, const Input& input, Frame& frame) {
         state.random = 0x2545f491u;
         state.mode = 99;
         state.wobble = state.spin = state.sway = 0;
+        state.spin_target = 0;
+        state.last_choices = static_cast<u32>(clamp(q15(input.slots[kPitch]) * 8 >> 15, 0, 7));
+        // The eased controls start where the controls are (the state's memory holds whatever
+        // was there before: easing from that overflows).
+        for (u32 i = 0; i < 8; ++i) state.shown_slots[i] = q15(input.slots[i]);
+        state.radius = kRadius;
         state.key = 0;
         state.day_radius = 0;
         state.spring_phase = 0;
+        state.orbit_shown = 0;
         state.spring_wait = 0;
         for (Mark& m : state.marks) m = Mark{0, 0, 0};
         state.marks_next = 0;
         state.due = 0;
-        for (System& s : state.systems) s = System{0, 0, 0, 0, 0, 0};
+        for (System& s : state.systems) s = System{};
         state.systems_next = 0;
         state.cloud_turn = 0;
-        for (i32& v : state.field) v = 0;
+        for (i16& v : state.field) v = 0;
+        for (i16& v : state.field_target) v = 0;
+        state.bg_time = 0;
+        for (i32& v : state.eased) v = 0;
         state.write = state.head = state.shown = state.leap_from = 0;
         state.leap_at = state.leaping = 0;
         state.slice_born = 0;
@@ -1052,15 +1230,15 @@ void display(DisplayState& state, const Input& input, Frame& frame) {
     // Shift row: Mode, Motion, Sync and Hold.
     static const u8 kPages[2][4] = {{kActivity, kSize, kShape, kPitch}, {kDrift, kRepeats, kDroop, kSpace}};
     static const char* const kTitles[3][8] = {
-        {"activity", "size", "shape", "pitch", "drift", "repeats", "droop", "space"},
-        {"mode", "motion", "sync", "hold", "drift", "repeats", "droop", "space"},
+        {"activity", "size", "shape", "pitch", "drift", "repeats", "droop", "echo"},
+        {"mode", "motion", "sync", "hold", "drift", "repeats", "droop", "echo"},
         {"activity", "size", "shape", "pitch", "mode", "motion", "sync", "hold"}};
     // The screens' names (the effect's Cloud, Stretch, Spring and Slice).
     static const char* const kModes[4] = {"wthr", "sat", "orbit", "plate"};  // (5 letters fit)
     // Motion's shape, then - for bending down or + for up.
     static const char* const kMotions[6] = {"both-", "both+", "out-", "out+", "in-", "in+"};
     static const char* const kSyncs[2] = {"free", "beat"};
-    static const char* const kHolds[9] = {"inf", "64s", "32s", "16s", "8s", "4s", "2s", "1s", "off"};
+    static const char* const kHolds[9] = {"off", "1s", "2s", "4s", "8s", "16s", "32s", "64s", "inf"};
     char values[8][header_capacity];
     captions(values, input.slots);
     u32 page = 0;
@@ -1103,10 +1281,42 @@ void display(DisplayState& state, const Input& input, Frame& frame) {
     }
     page_header(state.header, input, frame, titles, values, kNodeBars, kPages);
 
-    if (mode == 0) cloud_screen(state, input, frame, dt, still);
-    else if (mode == 1) stretch_screen(state, input, frame, dt, still);
-    else if (mode == 2) spring_screen(state, input, frame, dt, still);
-    else slice_screen(state, input, frame, dt, still);
+    // The controls as the screens show them, eased as Earthshine's: a turn settles within
+    // about 0.15 s. (Pitch picks a set, so it isn't eased; the header shows them as they are.)
+    Input shown = input;
+    const i32 rate = still || !state.ready ? unit : clamp(dt * 24, 0, unit);
+    for (u32 i = 0; i < 8; ++i) {
+        const i32 target = q15(input.slots[i]);
+        const i32 step = (target - state.shown_slots[i]) * rate >> 10;
+        state.shown_slots[i] = step && i != kPitch ? state.shown_slots[i] + step : target;
+        shown.slots[i] = state.shown_slots[i] << 16;
+    }
+    // The globe's turn, as Earthshine's: a new Pitch set turns it an eighth for each set it
+    // moves (back when going down), as a new interval turns Earthshine's, coasting there;
+    // Drift drifts it round as Mod does, up to 0.12 turns a second at full. Otherwise it
+    // stays still.
+    const u32 choices = static_cast<u32>(clamp(q15(input.slots[kPitch]) * 8 >> 15, 0, 7));  // the Pitch set
+    if (state.ready && !still) {
+        state.spin_target += (static_cast<i32>(choices) - static_cast<i32>(state.last_choices)) * (450 << 10);
+        state.spin_target += dt * (432 * state.shown_slots[kDrift] >> 15);
+        const i32 coast = clamp(dt * 12, 0, unit);  // settling within about 0.3 s
+        const i32 apart = state.spin_target - state.spin;
+        const i32 step = static_cast<i32>((static_cast<u32>(apart > 0 ? apart : -apart) >> 10) * static_cast<u32>(coast));
+        state.spin += apart > 0 ? (step ? step : apart) : (step ? -step : apart);
+        // Keep both within a turn of the start, whole turns apart.
+        const i32 whole = 3600 << 10;
+        while (state.spin >= whole) { state.spin -= whole; state.spin_target -= whole; }
+        while (state.spin < 0) { state.spin += whole; state.spin_target += whole; }
+    }
+    state.last_choices = choices;
+    // Echo (the space control) sets how far away the Earth is, as Dry sets Earthshine's (reversed: more space,
+    // further): 63 px at 0 down to 32 px at full, in whole pixels so outlines redraw only
+    // when it visibly changes.
+    state.radius = kRadius - (((kRadius - 32) * state.shown_slots[kSpace] + 16384) >> 15);
+    if (mode == 0) cloud_screen(state, shown, frame, dt, still);
+    else if (mode == 1) stretch_screen(state, shown, frame, dt, still);
+    else if (mode == 2) spring_screen(state, shown, frame, dt, still);
+    else slice_screen(state, shown, frame, dt, still);
     state.ready = 1;
 }
 }

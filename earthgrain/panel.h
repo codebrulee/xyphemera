@@ -12,7 +12,7 @@ const opxy::i32 kCx = 240, kCy = 128, kRadius = 63;
 const opxy::i32 kLeanTenths = 234, kTipTenths = 180;
 // The day side: the sun's nearness to us (Q10) and its direction on the screen, y up, Q10.
 const opxy::i32 kSunNear = -614, kSunX = 749, kSunY = -698;
-// Palette: greys 0..11 (their levels), then the night disc, then night with a bright, middling and dim edge.
+// Palette: greys 0..11 (their levels), then the night disc, then night with a light, middling and dim edge.
 const opxy::u32 kGreys = 12, kShadeNight = 12, kShadeEdge = 13, kShadeEdgeMid = 14, kShadeEdgeDim = 15;
 const opxy::u8 kGreyLevel[12] = {29, 40, 50, 60, 75, 87, 100, 125, 150, 175, 205, 255};
 // Base greys: the day side, the limb, the meridians and the axis.

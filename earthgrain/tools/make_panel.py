@@ -20,12 +20,13 @@ SHADOW = 0.2                     # the share of the globe that is day (a crescen
 POINTS = 64
 
 # Palette: twelve greys (lines and fills), then the night disc and its limb, then night
-# with a white, middling and dim edge (Plates' lifted plate, flashing with its slice).
+# with a light, middling and dim edge (lightest 0xCD, Earthshine's pointer): Plates' lifted
+# plate, its edge brightening with its slice.
 GREYS = [0x1D, 0x28, 0x32, 0x3C, 0x4B, 0x57, 0x64, 0x7D, 0x96, 0xAF, 0xCD, 0xFF]
 NIGHT, EDGE, EDGE_MID, EDGE_DIM = len(GREYS), len(GREYS) + 1, len(GREYS) + 2, len(GREYS) + 3
 
 # Nodes: the day side and three more outlines (the mutable ones), the header's
-# eight bars, the night disc, the axis (kept, hidden), the dashes, then the dots (grains:
+# eight bars, the night disc, the axis (Earthshine's), the dashes, then the dots (grains:
 # Orbit's marks and Satellite's satellites).
 NODE_DAY, NODE_MERIDIANS, MERIDIANS = 0, 1, 3
 NODE_BARS = 4
@@ -35,7 +36,7 @@ SPECKS = 456
 NODE_DOTS = NODE_SPECKS + SPECKS
 DOTS = 24
 AXIS_HALF = 34
-STATE_BYTES = 2556  # sizeof(DisplayState): checked against the compiled type by sdk.py test
+STATE_BYTES = 3432  # sizeof(DisplayState): checked against the compiled type by sdk.py test
 
 
 def num(x):
@@ -103,14 +104,16 @@ def main():
     for m in range(MERIDIANS):
         out.append(path(ring(30), id='%s_node_%d' % (PREFIX, NODE_MERIDIANS + m), transform='matrix(1 0 0 1 %d %d)' % (CX, CY),
                         fill='#3C3C3C', stroke='#3C3C3C', stroke_width=0.25))
-    out.append(path([(-0.4, -AXIS_HALF), (0.4, -AXIS_HALF), (0.4, AXIS_HALF), (-0.4, AXIS_HALF)],
+    # The dashes: 3 px long, trailing back from the origin; display.cpp moves, turns and
+    # scales each one (to 4.5 px) into a stretch of line.
+    for i in range(specks):
+        # (0.15 px longer at each end, so neighbours overlap a little and a line has no gaps)
+        out.append(path([(0.15, -0.3), (-3.15, -0.3), (-3.15, 0.3), (0.15, 0.3)], id='%s_node_%d' % (PREFIX, NODE_SPECKS + i),
+                        transform='matrix(1 0 0 1 640 320)', fill='#4B4B4B', stroke='#4B4B4B', stroke_width=0.1))
+    # The axis sits over the dashes (e.g. Weather's isobars) and below the dots.
+    out.append(path([(-0.3, -AXIS_HALF), (0.3, -AXIS_HALF), (0.3, AXIS_HALF), (-0.3, AXIS_HALF)],  # Earthshine's
                     id='%s_node_%d' % (PREFIX, NODE_AXIS), transform='matrix(1 0 0 1 %d %d)' % (CX, CY),
                     fill='#969696', stroke='#969696', stroke_width=0.25))
-    # The dashes: 3 px long, trailing back from the origin; display.cpp moves, turns and
-    # scales each one (to 6 px) into a stretch of line.
-    for i in range(specks):
-        out.append(path([(0, -0.3), (-3, -0.3), (-3, 0.3), (0, 0.3)], id='%s_node_%d' % (PREFIX, NODE_SPECKS + i),
-                        transform='matrix(1 0 0 1 640 320)', fill='#4B4B4B', stroke='#4B4B4B', stroke_width=0.1))
     # The dots: discs of radius 2 px, scaled to size (a node's scale is at most 2).
     for i in range(DOTS):
         out.append('<circle id="%s_node_%d" transform="matrix(1 0 0 1 640 320)" cx="0" cy="0" r="2" fill="#4B4B4B" stroke="#4B4B4B" stroke-width="0.1"/>'
@@ -119,7 +122,7 @@ def main():
         c = '#%02X%02X%02X' % (g, g, g)
         out.append('<circle id="%s_palette_%d" cx="640" cy="0" r="1" fill="%s" stroke="%s" stroke-width="0.25"/>' % (PREFIX, i, c, c))
     out.append('<circle id="%s_palette_%d" cx="640" cy="0" r="1" fill="#000000" stroke="#323232" stroke-width="0.5"/>' % (PREFIX, NIGHT))
-    for entry, edge in ((EDGE, '#FFFFFF'), (EDGE_MID, '#AFAFAF'), (EDGE_DIM, '#646464')):
+    for entry, edge in ((EDGE, '#CDCDCD'), (EDGE_MID, '#969696'), (EDGE_DIM, '#646464')):
         out.append('<circle id="%s_palette_%d" cx="640" cy="0" r="1" fill="#000000" stroke="%s" stroke-width="0.8"/>' % (PREFIX, entry, edge))
     out.append('</g>')
     open('panel.svg.fragment', 'w').write('\n'.join(out) + '\n')
@@ -142,7 +145,7 @@ def main():
     w('const opxy::i32 kLeanTenths = %d, kTipTenths = %d;' % (round(LEAN * 10), round(TIP * 10)))
     w('// The day side: the sun\'s nearness to us (Q10) and its direction on the screen, y up, Q10.')
     w('const opxy::i32 kSunNear = %d, kSunX = %d, kSunY = %d;' % (round(sz * 1024), round(sun[0] * 1024), round(sun[1] * 1024)))
-    w('// Palette: greys 0..%d (their levels), then the night disc, then night with a bright, middling and dim edge.' % (len(GREYS) - 1))
+    w('// Palette: greys 0..%d (their levels), then the night disc, then night with a light, middling and dim edge.' % (len(GREYS) - 1))
     w('const opxy::u32 kGreys = %d, kShadeNight = %d, kShadeEdge = %d, kShadeEdgeMid = %d, kShadeEdgeDim = %d;' % (len(GREYS), NIGHT, EDGE, EDGE_MID, EDGE_DIM))
     w('const opxy::u8 kGreyLevel[%d] = {%s};' % (len(GREYS), ', '.join(str(g) for g in GREYS)))
     w('// Base greys: the day side, the limb, the meridians and the axis.')

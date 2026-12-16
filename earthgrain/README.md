@@ -8,7 +8,7 @@ An Open-XY machine, ID `earthgrain`, in the [Xyphemera](../README.md) pack.
 
 | Page 1 (defaults) | Page 2 | Shift held |
 | --- | --- | --- |
-| ![Page 1: Weather, the Earth under isobars](screens/page1.png) | ![Page 2: Drift, Repeats, Droop, Space](screens/page2.png) | ![Shift: Mode, Motion, Sync, Hold](screens/shift.png) |
+| ![Page 1: Weather, the Earth under isobars](screens/page1.png) | ![Page 2: Drift, Repeats, Droop, Echo](screens/page2.png) | ![Shift: Mode, Motion, Sync, Hold](screens/shift.png) |
 
 ## Modes
 
@@ -43,8 +43,8 @@ the device's.)
 | | 1 | 2 | 3 | 4 |
 | --- | --- | --- | --- | --- |
 | Page 1 | Activity | Size (20 ms to 1.2 s) | Shape (Orbit: cycle) | Pitch |
-| Page 2 (press) | Drift | Repeats | Droop | Space |
-| Shift | Mode (Weather, Satellite, Orbit, Plates) | Motion | Sync (free, tempo) | Hold (forever, 64 s to 1 s, off) |
+| Page 2 (press) | Drift | Repeats | Droop | Echo |
+| Shift | Mode (Weather, Satellite, Orbit, Plates) | Motion | Sync (free, tempo) | Hold (off, 1 s to 64 s, forever) |
 
 - **Activity** is how busy the grains are. Weather: up to 60 grains a second.
   Satellite: how fast the play point moves (at 0 it stands still). Orbit: how
@@ -67,14 +67,17 @@ the device's.)
   the phrase's own loudness, so the drone evolves without fading or building up.
 - **Droop** bends the grains' pitch by up to an octave. In Orbit it follows the
   grains as they spread out; in the other modes a slow sway (4 s, or 2 bars on tempo).
-- **Space** is a light reverb after the grains, about 0.4 s to 2.3 s, on the
-  playing as well as the grains, so the change from one to the other is smooth.
+- **Echo** is a subtle ping-pong delay after the grains, on the playing as well as
+  the grains, so the change from one to the other is smooth. Low, a few soft repeats
+  near the centre; turned up, longer tails bouncing further left and right. Its time
+  is a dotted eighth on tempo (Sync), 3/8 s free. It also moves the globe further away.
 - **Motion** shapes the cycle Droop and Orbit follow: breathe (out and back),
   expand (out, then snap back) or contract (in, then snap out), each bending
   down or up.
 - **Sync** on tempo locks Activity, Orbit's cycle and Droop's sway to the song.
-- **Hold** sets what happens 1 s after the input goes quiet: hold the last
-  phrase forever, hold it and fade over 64 s down to 1 s, or not hold at all.
+- **Hold** sets what happens 1 s after the input goes quiet: not hold at all
+  (the default), hold the last phrase and fade over 1 s up to 64 s, or hold it
+  forever.
 
 ## How it works
 
@@ -89,9 +92,9 @@ the device's.)
   neither touches the held phrase. Playing again lets it go.
 - Plates finds where notes and hits begin and cuts there; with none (a pad,
   say) it cuts the phrase into eight even pieces.
-- Space is two diffusers a side into a loop of four delay lines mixed each pass
-  (a Householder mix), at half rate. The grain and reverb inner loops are
-  Blackfin assembly (`native/`), checked against their C references on the
+- Echo is one delay line at half rate, both sides packed as 16-bit floats, its
+  repeats crossing sides more as it rises and darkening as they go. The grain
+  inner loop is Blackfin assembly (`native/`), checked against their C references on the
   GNU Blackfin simulator (`tools/native-check`).
 - When the input and its tail are silent, it rests (about 1% CPU) and wakes on
   the next sound.

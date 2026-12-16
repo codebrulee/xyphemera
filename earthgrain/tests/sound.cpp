@@ -29,7 +29,7 @@ static void words_for(const Settings& s, opxy::i32 (&p)[12]) {
     p[8] = q31((s.mode + 0.5) / 4);   // the Shift row: Mode, then Motion
     p[9] = q31((s.motion * 2 + s.bend + 0.5) / 6);  // Motion: its shape, bending down or up
     p[10] = q31((s.sync + 0.5) / 2);  // Sync: free, tempo
-    p[11] = q31((s.hold + 0.5) / 9);  // Hold: forever, 64 s .. 1 s, off
+    p[11] = q31((8 - s.hold + 0.5) / 9);  // Hold's choices run off, 1 s .. 64 s, forever: s.hold counts the other way
 }
 
 // Runs `seconds` of input(n) (both sides) and returns the wet, (left + right) / 2.

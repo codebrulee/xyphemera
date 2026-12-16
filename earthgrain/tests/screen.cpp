@@ -12,6 +12,8 @@ int main() {
     for (int start = 0; start < 2; ++start)
         for (unsigned mode = 0; mode < 4; ++mode) {
             earthgrain::DisplayState state;
+            // Junk first: the device hands the screen memory holding whatever was there before.
+            std::memset(&state, 0xA5 + mode * 16 + start, sizeof state);
             earthgrain::display_reset(state);
             opxy::draw::Input input{};
             input.elapsed = 34;  // 30 frames a second, Q10
@@ -58,6 +60,44 @@ int main() {
             std::printf("FAIL mode %u sync %u: expected %s %s; texts:", c.mode, c.sync, c.title, c.value);
             for (const auto& t : frame.texts) std::printf(" [%s]", t.chars);
             std::printf("\n");
+            ++failures;
+        }
+    }
+
+    // Weather isobars stay duller than the globe's shaded crescent (kDayGrey) at every globe size.
+    const opxy::i32 spaces[] = {0, 0x26666666, 0x7fffffff};
+    for (opxy::i32 space : spaces) {
+        earthgrain::DisplayState state;
+        earthgrain::display_reset(state);
+        opxy::draw::Input input{};
+        input.elapsed = 34;
+        input.track = 14;
+        for (unsigned i = 0; i < 4; ++i) input.shown[i] = static_cast<opxy::u8>(i);
+        input.choices[0] = 0;  // Weather
+        input.slots[0] = 0x50000000;
+        input.slots[1] = 0x33333333;
+        input.slots[2] = 0x40000000;
+        input.slots[4] = 0x26666666;
+        input.slots[7] = space;
+        unsigned seen = 0;
+        for (int f = 0; f < 120; ++f) {
+            earthgrain::display(state, input, frame);
+            for (unsigned i = 0; i < earthgrain::panel::kSpecks; ++i) {
+                const auto& n = frame.nodes[earthgrain::panel::kNodeSpecks + i];
+                if (n.x >= opxy::draw::hidden_x * opxy::draw::unit) continue;
+                ++seen;
+                if (n.shade >= earthgrain::panel::kGreys || earthgrain::panel::kGreyLevel[n.shade] >= earthgrain::panel::kDayGrey) {
+                    std::printf("FAIL weather isobar shade %u (level %u) >= day grey %d at space 0x%x frame %d\n",
+                                n.shade, n.shade < earthgrain::panel::kGreys ? earthgrain::panel::kGreyLevel[n.shade] : 999u,
+                                earthgrain::panel::kDayGrey, space, f);
+                    ++failures;
+                    f = 120;
+                    break;
+                }
+            }
+        }
+        if (!seen) {
+            std::printf("FAIL weather drew no isobars at space 0x%x\n", space);
             ++failures;
         }
     }
