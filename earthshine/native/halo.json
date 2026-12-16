@@ -1,0 +1,6 @@
+{
+  "symbol": "earthshine_native_halo",
+  "stackBytes": 16,
+  "range": "h points to a valid earthshine::Halo (4 bands); x is Q31",
+  "reference": "earthshine::halo_reference (native/halo.hpp)"
+}

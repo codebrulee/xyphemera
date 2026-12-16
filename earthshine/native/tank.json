@@ -1,0 +1,6 @@
+{
+  "symbol": "earthshine_native_tank",
+  "stackBytes": 28,
+  "range": "words holds tables::kWords (73505) i32s; job holds valid TankJob",
+  "reference": "earthshine::tank_reference (native/tank.hpp)"
+}

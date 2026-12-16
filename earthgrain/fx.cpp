@@ -402,7 +402,7 @@ bool on_grid(State& s, const opxy::Transport& t, u32 per_beat) {
 }
 
 // Cloud: grains at random, Activity² x 60 a second, each Size long (20 ms to 1.2 s).
-void cloud(State& s, Grain* grains, const opxy::Transport& t, opxy::Parameters p) {
+__attribute__((noinline)) void cloud(State& s, Grain* grains, const opxy::Transport& t, opxy::Parameters p) {
     const i32 activity = control(p[kActivity]);
     const i32 activity2 = multiply(activity, activity);
     const i32 out = sway(s, t, p);
@@ -457,7 +457,7 @@ void cloud(State& s, Grain* grains, const opxy::Transport& t, opxy::Parameters p
 // played moves it to that note; between notes it falls behind, up to 3 s, then jumps to just
 // behind the playing; holding, it loops through the phrase.
 const u32 kStretchLag = kRate * 3;
-void stretch(State& s, Grain* grains, const opxy::Transport& t, opxy::Parameters p) {
+__attribute__((noinline)) void stretch(State& s, Grain* grains, const opxy::Transport& t, opxy::Parameters p) {
     const i32 activity = control(p[kActivity]);
     const i32 out = sway(s, t, p);
     const u32 speed = static_cast<u32>(multiply(activity, activity)) >> 15;  // Q16
@@ -534,7 +534,7 @@ void stretch(State& s, Grain* grains, const opxy::Transport& t, opxy::Parameters
 // cycle further from the last.
 const bool kSpringMove = false;   // the place it plays moves on at half speed through a cycle
 const i32 kSpringShape = 858993459;  // its grains' own envelope: a rounded pluck (0.4)
-void spring(State& s, Grain* grains, const opxy::Transport& t, opxy::Parameters p) {
+__attribute__((noinline)) void spring(State& s, Grain* grains, const opxy::Transport& t, opxy::Parameters p) {
     // The cycle: free, 0.25 s x 120^shape, up to 30 s; with Sync on tempo, half a beat to 64
     // beats, following the song position while it plays.
     const i32 shape = control(p[kShape]);
@@ -653,7 +653,7 @@ void spring(State& s, Grain* grains, const opxy::Transport& t, opxy::Parameters 
 
 const u32 kSliceLive = kRate * 4;
 const u32 kSlicePreroll = 353;          // 8 ms early, so a slice's fade-in is done by its onset
-void slice(State& s, Grain* grains, const u32* onsets, const opxy::Transport& t, opxy::Parameters p) {
+__attribute__((noinline)) void slice(State& s, Grain* grains, const u32* onsets, const opxy::Transport& t, opxy::Parameters p) {
     const i32 activity = control(p[kActivity]);
     const i32 out = sway(s, t, p);
     if (activity < 21474836) return;  // under 1%: none
@@ -1030,7 +1030,8 @@ void process(State& state, opxy::Buffer buffer, const opxy::Transport& transport
     i32 lift = state.lift << 6, trim = state.trim << 6;  // Q18 and Q21, a 64th of the change a sample
     const i32 lift_step = lift_to - state.lift, trim_step = trim_to - state.trim;
     i32 held_peak = 0;
-    const i32 keep = static_cast<i32>(square_root(static_cast<u32>((1 << 30) - rewrite * rewrite)));  // Q15
+    const u32 frozen = state.frozen;
+    const i32 keep = frozen && rewrite > 16 ? static_cast<i32>(square_root(static_cast<u32>((1 << 30) - rewrite * rewrite))) : 0;  // Q15
     u32* onsets = reinterpret_cast<u32*>(buffer.words + kOnsetOffset);
     // An onset: the input jumps above three times where it has lately been (and above a floor about
     // 68 dB under full scale, so quiet sends are cut too), at least 60 ms after the last.
@@ -1039,21 +1040,21 @@ void process(State& state, opxy::Buffer buffer, const opxy::Transport& transport
     // the state would otherwise be read back from memory every sample.)
     u32 write = state.write, written = state.written, onset_count = state.onsets, last_onset = state.last_onset;
     u32 rewrite_at = state.rewrite, draining = state.draining;
-    const u32 frozen = state.frozen, region_start = state.region_start, region_length = state.region_length;
-    for (u32 i = 0; i < frames; ++i) {
-        const i32 sum = (left[i] >> 1) + (right[i] >> 1);
-        // Q23 at full-scale level, keeping every bit the bus has (Q15 for the level).
-        const i32 x = sum > (kTop >> (kBusShift - 8)) ? kTop : sum < -(kTop >> (kBusShift - 8)) ? -kTop : sum << (kBusShift - 8);
-        const i32 magnitude = (x < 0 ? -x : x) >> 8;
-        if (magnitude > peak) peak = magnitude;
-        // Without DC (about 10 Hz and below): rounding round the loop would otherwise build an
-        // offset pass after pass, until it was as loud as the phrase.
-        dc += multiply(feedback[i] - dc, 3060000);  // about 0.0014
-        tone += multiply(feedback[i] - dc - tone, 644218880);  // 0.3
-        const i32 tone_magnitude = (tone < 0 ? -tone : tone) >> 8;
-        if (tone_magnitude > tone_peak) tone_peak = tone_magnitude;
-        if (draining && write == region_start) draining = 0;  // never into the phrase
-        if (!frozen || draining) {
+    const u32 region_start = state.region_start, region_length = state.region_length;
+    if (!frozen) {
+        for (u32 i = 0; i < frames; ++i) {
+            const i32 sum = (left[i] >> 1) + (right[i] >> 1);
+            // Q23 at full-scale level, keeping every bit the bus has (Q15 for the level).
+            const i32 x = sum > (kTop >> (kBusShift - 8)) ? kTop : sum < -(kTop >> (kBusShift - 8)) ? -kTop : sum << (kBusShift - 8);
+            const i32 magnitude = (x < 0 ? -x : x) >> 8;
+            if (magnitude > peak) peak = magnitude;
+            // Without DC (about 10 Hz and below): rounding round the loop would otherwise build an
+            // offset pass after pass, until it was as loud as the phrase.
+            dc += multiply(feedback[i] - dc, 3060000);  // about 0.0014
+            tone += multiply(feedback[i] - dc - tone, 644218880);  // 0.3
+            const i32 tone_magnitude = (tone < 0 ? -tone : tone) >> 8;
+            if (tone_magnitude > tone_peak) tone_peak = tone_magnitude;
+            if (draining && write == region_start) draining = 0;  // never into the phrase
             // The fed-back part stays within half scale, so at high Repeats the loop saturates
             // gently rather than growing until it clips.
             i32 v = x + (feed ? soft23(multiply(tone, feed << 16), 2097152) : 0);
@@ -1069,7 +1070,31 @@ void process(State& state, opxy::Buffer buffer, const opxy::Transport& transport
             if (++write == kLength) write = 0;
             ++written;
         }
-        if (frozen) {
+    } else {
+        for (u32 i = 0; i < frames; ++i) {
+            const i32 sum = (left[i] >> 1) + (right[i] >> 1);
+            const i32 x = sum > (kTop >> (kBusShift - 8)) ? kTop : sum < -(kTop >> (kBusShift - 8)) ? -kTop : sum << (kBusShift - 8);
+            const i32 magnitude = (x < 0 ? -x : x) >> 8;
+            if (magnitude > peak) peak = magnitude;
+            dc += multiply(feedback[i] - dc, 3060000);  // about 0.0014
+            tone += multiply(feedback[i] - dc - tone, 644218880);  // 0.3
+            const i32 tone_magnitude = (tone < 0 ? -tone : tone) >> 8;
+            if (tone_magnitude > tone_peak) tone_peak = tone_magnitude;
+            if (draining && write == region_start) draining = 0;  // never into the phrase
+            if (draining) {
+                i32 v = x + (feed ? soft23(multiply(tone, feed << 16), 2097152) : 0);
+                v = v > kTop ? kTop : v < -kTop ? -kTop : v;
+                const i16 c = encode(v);
+                recording[write] = c;
+                if (write == 0) recording[kLength] = c;
+                if (magnitude > onset_above && (!onset_count || written - last_onset > kOnsetGap)) {
+                    onsets[onset_count % kOnsets] = written;
+                    ++onset_count;
+                    last_onset = written;
+                }
+                if (++write == kLength) write = 0;
+                ++written;
+            }
             if (rewrite > 16) {
                 u32 index = region_start + rewrite_at;
                 if (index >= kLength) index -= kLength;
@@ -1157,10 +1182,11 @@ void process(State& state, opxy::Buffer buffer, const opxy::Transport& transport
     }
 
     check_grains(grains);
-    // The dry input, for Space (a send returns only its wet: the space of what is played, never
+    // The dry input, for Echo (a send returns only its wet: the echo of what is played, never
     // the playing itself again): at half rate, at the level grains of it would have (half the
-    // input's, in Q26: the output doubles them), halved again for headroom as Space halves the grains.
-    {
+    // input's, in Q26: the output doubles them), halved again for headroom as Echo halves the grains.
+    const bool echo_on = control(parameters[kSpace]) >= 21474836;
+    if (echo_on) {
         i32* dry_left = buffer.words + kScratchOffset;
         i32* dry_right = dry_left + kHalfBlock;
         const i32 top = 1 << 27;
@@ -1168,7 +1194,7 @@ void process(State& state, opxy::Buffer buffer, const opxy::Transport& transport
             i32 a = (left[2 * i] >> 1) + (left[2 * i + 1] >> 1), b = (right[2 * i] >> 1) + (right[2 * i + 1] >> 1);
             a = a > top - 1 ? top - 1 : a < -top ? -top : a;
             b = b > top - 1 ? top - 1 : b < -top ? -top : b;
-            dry_left[i] = a << (kBusShift - 7);  // (twice a quarter of the pair, as Space takes the grains)
+            dry_left[i] = a << (kBusShift - 7);  // (twice a quarter of the pair, as Echo takes the grains)
             dry_right[i] = b << (kBusShift - 7);
         }
     }
@@ -1182,7 +1208,7 @@ void process(State& state, opxy::Buffer buffer, const opxy::Transport& transport
         }
     if (!live || !state.frozen) state.draining = 0;
     for (u32 i = 0; i < frames; ++i) feedback[i] = ((left[i] >> 1) + (right[i] >> 1)) >> 3;  // Q23
-    echo(state, buffer.words + kEchoOffset, buffer.words + kScratchOffset, left, right, transport, parameters);
+    if (echo_on) echo(state, buffer.words + kEchoOffset, buffer.words + kScratchOffset, left, right, transport, parameters);
     // Doubled, then rounded off above three-quarters scale, and back to the bus's level. Most
     // samples are well under the knee (Q15 24575, doubled): those only shift.
     const i32 under = 24575 << 10, over = 24576 << 10;

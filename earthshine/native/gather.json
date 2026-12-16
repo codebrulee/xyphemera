@@ -1,0 +1,6 @@
+{
+  "symbol": "earthshine_native_gather",
+  "stackBytes": 8,
+  "range": "n >= 0; mask = 2^k - 1; dir in {-1, +1}; shift in 0..20; out holds n i16s",
+  "reference": "earthshine::gather_reference (native/gather.hpp)"
+}

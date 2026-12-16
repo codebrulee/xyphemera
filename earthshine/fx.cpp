@@ -1,4 +1,8 @@
 #include "core.h"
+#include "native/correlate.hpp"
+#include "native/gather.hpp"
+#include "native/halo.hpp"
+#include "native/tank.hpp"
 #include <opxy/q31.hpp>
 #include <opxy/q15.hpp>
 
@@ -35,9 +39,6 @@ const i32 kSubSemitones[3] = {-12, -24, -7};
 // and its fall a block once the input is below it (0.3 s).
 const i32 kReleaseFloor = 4294967;
 const i32 kReleaseFall = 2137120301;
-// The input all-passes' gains, shorter pair first (as Dattorro's input diffusion).
-const i32 kDiffuse1 = 1503238554;  // 0.7: the loop's first diffusers (as -0.7)
-const i32 kAllpassGain[kAllpasses] = {1610612736, 1610612736, 1342177280};  // 0.75, 0.75, 0.625
 
 i32 control(i32 word) { return word < 0 ? 0 : word; }
 u32 choice(i32 word, u32 count) {
@@ -48,13 +49,6 @@ u32 choice(i32 word, u32 count) {
 // Saturating left shift by 3, undoing the reads' headroom.
 
 i32 onepole(i32& z, i32 x, i32 a) { return z = add(z, multiply(add(x, -z), a)); }
-
-// Gentle in-loop saturation: x - x^3/4 on the clamped input. Slope 1 at
-// silence, so it never changes the decay of a quiet tail.
-i32 warm(i32 x) {
-    const i32 cube = multiply(multiply(x, x), x);
-    return add(x, -(cube >> 2));
-}
 
 // 2^f for f in [0, 1), Q16 in, Q30 out (minimax cubic, error about 1e-4).
 // 32-bit only: the firmware supplies no 64-bit multiply.
@@ -121,25 +115,15 @@ struct Search {
     i32 jump;               // the result, Q16, once kDone
 };
 
-// The halo's state: its bands' filter states, and this block's coefficients
-// (the state-variable filter's a1..a3 and each band's gain, with its fade).
-struct Halo {
-    u32 phase;                   // where the bands are in their sweep, 2^32 a sweep
-    i32 ic1[4], ic2[4];
-    i32 a1[4], a2[4], a3[4], gain[4];
-};
+// (Halo is defined in native/halo.hpp.)
 
 struct Tank {
     u32 t;                       // half-rate sample count: every line's write position
     i32 down;                    // decimation one-pole, on the input's mono
     i32 held[2][2];              // the last two half-rate wet samples, per side
-    i32 damp[2], gain[2];        // per half of the figure-eight
-    i32 dc[2];                   // DC blocks on what enters the tank
+    TankJob job;                 // DC block, figure-eight states/gains/mod ages, wet stereo out
     u32 lfo[2];
-    i32 offset[2];               // the modulated read ages, Q16, gliding each tick
-    i32 slide[2];                // per tick, toward the end of the block's
-    i32 still;                   // Mod off and every line at its length: plain reads
-    i32 decay_word, tone;
+    i32 decay_word;
     i32 sub_gain, up_gain, depth, width, pan;  // smoothed
     u32 pan_phase;               // the autopan's sway, 2^32 a cycle
     i32 pan_left, pan_right;     // this block's gains, Q31
@@ -148,7 +132,6 @@ struct Tank {
     i32 follow_fast, follow_slow, swell, swell_target, swell_rise;
     u32 shimmer_delay;           // Delay, half-rate samples
     i32 rate;                    // the LFOs' speed, Q16 (1 to 2.5)
-    i32 wet[2];
     i32 heard[2];
     i32 up_high[1], up_low[1], sub_high[1], sub_low[1][2];
     i32 pitch_key;
@@ -196,8 +179,11 @@ struct Line {
 };
 
 struct Lines {
-    Line line[kLines];
-    i16* scratch;  // the searches' samples, 12 bits each
+    i32* words;
+    Line shift[2];  // up, sub
+    i32* pre;
+    i32* shimmer;
+    i16* scratch;   // the searches' samples, 12 bits each
 };
 
 i32 at(const Line& l, u32 t, u32 age) { return l.words[(t - age) & l.mask]; }
@@ -210,11 +196,9 @@ i32 linear(const Line& l, u32 t, i32 age) {
 }
 
 
-// Bits needed for |v|.
-i32 bits(u32 v) {
-    i32 n = 0;
-    while (v) { ++n; v >>= 1; }
-    return n;
+// Bits needed for |v| (one SIGNBITS instruction on Blackfin).
+inline i32 bits(u32 v) {
+    return static_cast<i32>(v) < 0 ? 32 : v ? 31 - __builtin_clrsb(static_cast<i32>(v)) : 0;
 }
 
 // The splice search: the jump (Q16 samples) whose source best matches the
@@ -263,34 +247,6 @@ void search_start(Search& q, const Line& l, u32 t, i32 a, bool up, i32 centre, i
     q.phase = kCopying;
 }
 
-// One lag's products, `n` of them, `step` apart: the reference forward, the
-// candidates back. 16 x 16 products, a hardware loop on the Blackfin.
-template <i32 kStep>
-__attribute__((noinline)) void correlate(const i16* r, const i16* c, i32 n, i32* sums) {
-    i32 cs = sums[0], es = sums[1];
-    for (i32 i = 0; i < n; ++i) {
-        const i32 u = *r, v = *c;
-        cs += opxy::q15::product(u, v);
-        es += opxy::q15::product(v, v);
-        r += kStep;
-        c -= kStep;
-    }
-    sums[0] = cs;
-    sums[1] = es;
-}
-
-// `n` line samples into the scratch, reduced to 12 bits: from word `index`
-// (masked), stepping `dir` (+1 or -1).
-__attribute__((noinline)) void gather(i16* out, const i32* words, u32 mask, u32 index, i32 n, i32 dir, i32 shift) {
-    for (i32 i = 0; i < n; ++i) {
-        i32 v = words[index & mask] >> shift;
-        v = v > 2047 ? 2047 : v;
-        v = v < -2047 ? -2047 : v;
-        out[i] = static_cast<i16>(v);
-        index += static_cast<u32>(dir);
-    }
-}
-
 // A turn of the search (every kSearchEvery ticks): copies, then lags, `budget`
 // units' worth.
 __attribute__((noinline)) void search_step(Search& q, const Line& l, i16* scratch, const Geometry& g) {
@@ -307,8 +263,8 @@ __attribute__((noinline)) void search_step(Search& q, const Line& l, i16* scratc
             const i32 end = reference ? m : m + span;
             i32 n = budget;
             if (n > end - q.i) n = end - q.i;
-            if (reference) gather(ref + q.i, l.words, l.mask, q.t0 - static_cast<u32>(q.a - q.i), n, 1, q.shift);
-            else gather(cand + (q.i - m), l.words, l.mask, q.t0 - static_cast<u32>(base + (q.i - m)), n, -1, q.shift);
+            if (reference) gather_run(ref + q.i, l.words, l.mask, q.t0 - static_cast<u32>(q.a - q.i), n, 1, q.shift);
+            else gather_run(cand + (q.i - m), l.words, l.mask, q.t0 - static_cast<u32>(base + (q.i - m)), n, -1, q.shift);
             q.i += n;
             budget -= n;
         }
@@ -350,8 +306,7 @@ __attribute__((noinline)) void search_step(Search& q, const Line& l, i16* scratc
         i32 n = (m - k + k_step - 1) >> (fine ? (kFineStep == 2 ? 1 : 2) : 3);
         if (n > budget) n = budget;
         i32 sums[2] = {q.c, q.e};
-        if (fine) correlate<kFineStep>(ref + k, cand + offset - k, n, sums);
-        else correlate<8>(ref + k, cand + offset - k, n, sums);
+        correlate_run(ref + k, cand + offset - k, sums, n, k_step * 2);
         k += n * k_step;
         budget -= n;
         const i32 c = sums[0], e = sums[1];
@@ -443,78 +398,8 @@ i32 glide(i32 value, i32 target) {
     return step ? value + step : target;
 }
 
-// One half-rate sample through the tank.
-// Reads and writes on line N, a constant: its mask folds into the code, so
-// only its words pointer is loaded.
-template <u32 N>
-i32 read(const Lines& lines, u32 t, u32 age) { return lines.line[N].words[(t - age) & kLineMask[N]]; }
-template <u32 N>
-void write(const Lines& lines, u32 t, i32 v) { lines.line[N].words[t & kLineMask[N]] = v; }
-
-// The output taps, unrolled at compile time so each one's line, age and sign
-// are constants: a read and an add, where a loop looked each up every tick.
-template <u32 N>
-struct Taps {
-    static i32 left(const Lines& lines, u32 t) {
-        const i32 v = read<kTankLine + kTapsLeft[N - 1][0]>(lines, t, kTapsLeft[N - 1][1]) >> 2;
-        return add(Taps<N - 1>::left(lines, t), kTapsLeft[N - 1][2] > 0 ? v : -v);
-    }
-    static i32 right(const Lines& lines, u32 t) {
-        const i32 v = read<kTankLine + kTapsRight[N - 1][0]>(lines, t, kTapsRight[N - 1][1]) >> 2;
-        return add(Taps<N - 1>::right(lines, t), kTapsRight[N - 1][2] > 0 ? v : -v);
-    }
-};
-template <>
-struct Taps<0> {
-    static i32 left(const Lines&, u32) { return 0; }
-    static i32 right(const Lines&, u32) { return 0; }
-};
-
-// The input all-passes, unrolled at compile time like the taps.
-template <u32 N>
-struct Diffuse {
-    static i32 run(const Lines& lines, u32 t, i32 x) {
-        x = Diffuse<N - 1>::run(lines, t, x);
-        const i32 g = kAllpassGain[N - 1];
-        const i32 d = read<kAllpassLine + N - 1>(lines, t, kAllpassLen[N - 1]);
-        const i32 w = add(x, -multiply(d, g));
-        write<kAllpassLine + N - 1>(lines, t, w);
-        return add(d, multiply(w, g));
-    }
-};
-template <>
-struct Diffuse<0> {
-    static i32 run(const Lines&, u32, i32 x) { return x; }
-};
-
-// One half of the figure-eight, its lines and lengths constants: v is the
-// input plus the other half's end.
-template <u32 H>
-void half(Tank& k, const Lines& lines, u32 t, i32 v) {
-    const u32 ap1 = kTankLine + H * 4, d1 = ap1 + 1, ap2 = ap1 + 2, d2 = ap1 + 3;
-    {
-        const i32 d = read<ap1>(lines, t, kAp1[H]);
-        const i32 w = add(v, multiply(d, kDiffuse1));  // gain -0.7
-        write<ap1>(lines, t, w);
-        v = add(d, -multiply(w, kDiffuse1));
-    }
-    write<d1>(lines, t, warm(v));
-    i32 y;
-    if (k.still) {
-        y = read<d1>(lines, t, kD1[H]);
-    } else {
-        const i32 age = k.offset[H] += k.slide[H];
-        y = linear(lines.line[d1], t, age);
-    }
-    y = multiply(onepole(k.damp[H], y, k.tone), k.gain[H]);
-    {
-        const i32 d = read<ap2>(lines, t, kAp2[H]);
-        const i32 w = add(y, -(d >> 1));  // gain 0.5
-        write<ap2>(lines, t, w);
-        y = add(d, w >> 1);
-    }
-    write<d2>(lines, t, y);
-}
+// (The figure-eight tank — DC block, 3 all-passes, two modulated halves, and
+// 10 output taps — lives in native/tank.hpp / native/tank.s.)
 
 // The halo, in place of the octave: four resonant band-passes on the wet's
 // middle, a quarter of the range apart, moving together through 250 Hz ..
@@ -533,7 +418,7 @@ i32 across(const i32* table, u32 at) {
 // does), so its gain at a band's centre times what recirculates (`level`) is
 // held under 0.95: with Decay at full it still dies away.
 const i32 kHaloLoop = 255013683;  // 0.95, an eighth
-void halo_block(Halo& h, i32 fine, bool falling, i32 level) {
+__attribute__((noinline)) void halo_block(Halo& h, i32 fine, bool falling, i32 level) {
     // Fine across its 33 points (Q31 in: 32 steps of 2^26), interpolated.
     const u32 at = static_cast<u32>(fine) >> 26, part = (static_cast<u32>(fine) >> 16) & 1023;
     const i32 damp = kHaloDamp[at] + ((kHaloDamp[at + 1] - kHaloDamp[at]) >> 10) * static_cast<i32>(part);
@@ -554,29 +439,14 @@ void halo_block(Halo& h, i32 fine, bool falling, i32 level) {
     h.phase += static_cast<u32>(static_cast<i32>(kHaloStep[at]) + ((static_cast<i32>(kHaloStep[at + 1]) - static_cast<i32>(kHaloStep[at])) >> 10) * static_cast<i32>(part));
 }
 
-// A tick: the input at a 16th (the bands ring up to Q times it), the bands'
-// sum back out at 32 times (their gains held at a 32nd).
-i32 halo_tick(Halo& h, i32 x) {
-    const i32 in = x >> 4;
-    i32 out = 0;
-    for (u32 b = 0; b < 4; ++b) {
-        const i32 v3 = in - h.ic2[b];
-        const i32 v1 = add(multiply(h.a1[b], h.ic1[b]), multiply(h.a2[b], v3));
-        const i32 v2 = add(add(h.ic2[b], multiply(h.a2[b], h.ic1[b])), multiply(h.a3[b], v3));
-        h.ic1[b] = add(v1, v1) - h.ic1[b];
-        h.ic2[b] = add(v2, v2) - h.ic2[b];
-        out = add(out, multiply(v1, h.gain[b]));
-    }
-    for (u32 n = 0; n < 5; ++n) out = add(out, out);
-    return out;
-}
+// (halo_tick is halo_run() in native/halo.hpp.)
 
 void tick(Tank& k, const Lines& lines, i32 in, bool listen_up, bool listen_sub) {
     const u32 t = ++k.t;
     // The input, in mono (everything after it is: the tank takes a mono
     // input and makes its stereo from its taps), 20 ms late.
-    write<kPreLine>(lines, t, in);
-    const i32 mono = read<kPreLine>(lines, t, 441);
+    lines.pre[t & kLineMask[kPreLine]] = in;
+    const i32 mono = lines.pre[(t - 441) & kLineMask[kPreLine]];
     // The sub: one shifter on both sides together (it is low enough to be
     // mono), band-limited to 25 Hz .. 2.5 kHz.
     const i32 sub_in = multiply(mono, k.sub_gain);
@@ -584,26 +454,29 @@ void tick(Tank& k, const Lines& lines, i32 in, bool listen_up, bool listen_sub) 
     // keeping its line written for when it returns.
     i32 sub = 0;
     if (listen_sub)
-        sub = shift(k.shifter[1], 1, lines.line[kShiftLine + 1], t, add(add(sub_in, sub_in), add(sub_in, sub_in)), kSub, 2, 0, true,
+        sub = shift(k.shifter[1], 1, lines.shift[1], t, add(add(sub_in, sub_in), add(sub_in, sub_in)), kSub, 2, 0, true,
                     k.search[1]);
     else
-        write<kShiftLine + 1>(lines, t, 0);
-    sub = add(sub, -onepole(k.sub_high[0], sub, kSubHigh));
-    sub = onepole(k.sub_low[0][1], onepole(k.sub_low[0][0], sub, kSubLow), kSubLow);
+        lines.shift[1].words[t & kLineMask[kShiftLine + 1]] = 0;
+    if (listen_sub || (k.sub_high[0] | k.sub_low[0][0] | k.sub_low[0][1])) {
+        sub = add(sub, -onepole(k.sub_high[0], sub, kSubHigh));
+        sub = onepole(k.sub_low[0][1], onepole(k.sub_low[0][0], sub, kSubLow), kSubLow);
+    }
     // The up layer: one shifter on the wet's middle, fed back to both sides
     // (the tank spreads it again), band-limited to 250 Hz .. 6 kHz.
     // It takes the note itself as well as the tank's output, so the first
     // octave comes straight from what's played, not once the tank has built.
-    const i32 up_in = add(add(k.wet[0] >> 1, k.wet[1] >> 1), in >> 1);
+    const i32 up_in = add(add(k.job.out[0] >> 1, k.job.out[1] >> 1), in >> 1);
     i32 up = 0;
     if (listen_up && k.halo_mode)
-        up = halo_tick(k.halo, up_in);
+        up = halo_run(&k.halo, up_in);
     else if (listen_up)
-        up = shift(k.shifter[0], 0, lines.line[kShiftLine], t, up_in,
+        up = shift(k.shifter[0], 0, lines.shift[0], t, up_in,
                    kUp, 0, 0, true, k.search[0]);
     else
-        write<kShiftLine>(lines, t, up_in);
-    up = onepole(k.up_low[0], up - onepole(k.up_high[0], up, kUpHigh), kUpLow);
+        lines.shift[0].words[t & kLineMask[kShiftLine]] = up_in;
+    if (listen_up || (k.up_high[0] | k.up_low[0]))
+        up = onepole(k.up_low[0], up - onepole(k.up_high[0], up, kUpHigh), kUpLow);
     i32 up_scaled = multiply(up, k.up_gain);
     // The halo mostly goes straight out (at 1.25, matching the octave's
     // level), a quarter of it back into the tank: fed back in full, it piles
@@ -628,35 +501,30 @@ void tick(Tank& k, const Lines& lines, i32 in, bool listen_up, bool listen_sub) 
     // each cycle); the slow follower rises to it over Swell's time and falls
     // with it, so it catches up fully once a note holds.
     k.follow_fast = add(k.follow_fast, multiply(level - k.follow_fast, kFollowFast));
-    k.follow_slow = k.swell_rise ? add(k.follow_slow, multiply(k.follow_fast - k.follow_slow,
-                                                               k.follow_fast > k.follow_slow ? k.swell_rise : kFollowFall))
-                                 : k.follow_fast;
-    k.swell = add(k.swell, (k.swell_target >> 8) - (k.swell >> 8));  // about 12 ms: no ripple per block
+    if (k.swell_rise) {
+        k.follow_slow = add(k.follow_slow, multiply(k.follow_fast - k.follow_slow,
+                                                    k.follow_fast > k.follow_slow ? k.swell_rise : kFollowFall));
+        k.swell = add(k.swell, (k.swell_target >> 8) - (k.swell >> 8));  // about 12 ms: no ripple per block
+    } else {
+        k.follow_slow = k.follow_fast;
+        if (k.swell != k.swell_target) k.swell = add(k.swell, (k.swell_target >> 8) - (k.swell >> 8));
+    }
     i32 shimmer = multiply(add(up_scaled, sub), k.swell);
     {
         // Delay: a fixed one. (A delay that moves bends the pitch of all that
         // passes through it, and the shimmer passes again and again.)
-        write<kShimmerLine>(lines, t, shimmer);
-        shimmer = read<kShimmerLine>(lines, t, k.shimmer_delay + 2);
+        lines.shimmer[t & kLineMask[kShimmerLine]] = shimmer;
+        shimmer = lines.shimmer[(t - (k.shimmer_delay + 2)) & kLineMask[kShimmerLine]];
     }
 
-    // The figure-eight (Dattorro's plate, Griesinger's topology): the input,
-    // in mono, through three all-passes, then into both halves of one loop.
-    // Each half: a decay diffuser (-0.7), a delay Mod drifts, damping and the
-    // decay's gain, a second diffuser (0.5), a delay; its end feeds the other.
-    i32 x = add(mono, shimmer);
-    x = add(x, -onepole(k.dc[0], x, kDcBlock));
-    x = Diffuse<kAllpasses>::run(lines, t, x);
-    const i32 ends[2] = {read<kTankLine + 3>(lines, t, kD2[0]), read<kTankLine + 7>(lines, t, kD2[1])};
-    half<0>(k, lines, t, add(x, ends[1]));
-    half<1>(k, lines, t, add(x, ends[0]));
-    // Out: Dattorro's taps, five a side, mostly from the other half.
-    i32 out[2] = {Taps<kTaps>::left(lines, t), Taps<kTaps>::right(lines, t)};
-    for (u32 ch = 0; ch < 2; ++ch) out[ch] = add(add(out[ch], out[ch]), multiply(out[ch], 347892350));  // x 2.16
-    k.wet[0] = out[0];
-    k.wet[1] = out[1];
+    // The figure-eight (Dattorro's plate, Griesinger's topology): DC block,
+    // three input all-passes, both halves (diffuser, modulated delay, damping,
+    // gain, diffuser, delay), and ten output taps scaled by 2.16.
+    k.job.x = add(mono, shimmer);
+    tank_run(lines.words, t, &k.job);
     {
-        const i32 mid = add(add(out[0] >> 1, out[1] >> 1), k.direct), side = multiply(add(out[0] >> 1, -(out[1] >> 1)), k.width);
+        const i32 mid = add(add(k.job.out[0] >> 1, k.job.out[1] >> 1), k.direct);
+        const i32 side = multiply(add(k.job.out[0] >> 1, -(k.job.out[1] >> 1)), k.width);
         k.heard[0] = multiply(add(mid, side), k.pan_left);
         k.heard[1] = multiply(add(mid, -side), k.pan_right);
     }
@@ -668,19 +536,19 @@ void tick(Tank& k, const Lines& lines, i32 in, bool listen_up, bool listen_sub) 
 // of 0..depth by the segment's end. Steering it this often keeps the bends in
 // its path too small to hear as a buzz.
 const u32 kModTicks = 8;
-void modulate(Tank& k) {
+__attribute__((noinline)) void modulate(Tank& k) {
     for (u32 c = 0; c < 2; ++c) {
         const i32 phase = static_cast<i32>(k.lfo[c]);
         const i32 magnitude = phase < 0 ? -(phase + 1) : phase;
         const i32 wave = multiply(phase, kMaximum - magnitude) * 4;  // -1..1
         k.lfo[c] += ((kLfoStep[c] * kModTicks) >> 8) * static_cast<u32>(k.rate >> 8);
         const i32 target = static_cast<i32>(kD1[c] << 16) + multiply(k.depth, (wave >> 1) + 0x40000000);
-        k.slide[c] = (target - k.offset[c]) / static_cast<i32>(kModTicks);
+        k.job.slide[c] = (target - k.job.offset[c]) / static_cast<i32>(kModTicks);
     }
     // Still once Mod is off and every line has glided back to its length.
-    k.still = !k.depth;
+    k.job.still = !k.depth;
     for (u32 c = 0; c < 2; ++c)
-        if (k.slide[c] || k.offset[c] != static_cast<i32>(kD1[c] << 16)) k.still = 0;
+        if (k.job.slide[c] || k.job.offset[c] != static_cast<i32>(kD1[c] << 16)) k.job.still = 0;
 }
 
 void setup(Tank& k) {
@@ -688,7 +556,7 @@ void setup(Tank& k) {
     for (u32 c = 0; c < 2; ++c) k.lfo[c] = kLfoPhase[c];
     k.decay_word = -1;
     k.pitch_key = -1;
-    for (u32 c = 0; c < 2; ++c) k.offset[c] = static_cast<i32>(kD1[c] << 16);
+    for (u32 c = 0; c < 2; ++c) k.job.offset[c] = static_cast<i32>(kD1[c] << 16);
     k.width = -1;  // none yet: the first block takes the control as it is
     k.pan = -1;
     k.swell = k.swell_target = kMaximum;
@@ -699,19 +567,19 @@ void setup(Tank& k) {
 }
 
 // Per block: the controls' targets.
-void controls(Tank& k, opxy::Parameters p) {
+__attribute__((noinline)) void controls(Tank& k, opxy::Parameters p) {
     // Decay: RT60 from 1 to 20 s, exponential. log2 gain = -K * 2^(-v log2 20).
     if (p[kDecay] != k.decay_word) {
         k.decay_word = p[kDecay];
         const i32 per_second = gain_for(multiply(control(p[kDecay]), 283234));  // 2^(-v log2 20), Q31
-        for (u32 c = 0; c < 2; ++c) k.gain[c] = gain_for(multiply(kDecayK[c], per_second));
+        for (u32 c = 0; c < 2; ++c) k.job.gain[c] = gain_for(multiply(kDecayK[c], per_second));
     }
     // Tone: the damping table, interpolated.
     const u32 tone = static_cast<u32>(control(p[kTone])) >> 16;  // Q15
     const u32 at_index = tone >> 10, part = tone & 1023;
     const i32 target_tone = at_index >= 32 ? kToneCoefficient[32]
                                            : kToneCoefficient[at_index] + ((kToneCoefficient[at_index + 1] - kToneCoefficient[at_index]) >> 10) * static_cast<i32>(part);
-    k.tone = target_tone;
+    k.job.tone = target_tone;
     // Mod: up to 10 ms (220 samples) of drift, Q16, on a squared curve so its
     // first half covers the gentle range; the LFOs speed up to 2.5 times as fast.
     const i32 mod = control(p[kMod]);
@@ -806,9 +674,14 @@ void process(State& state, opxy::Buffer buffer, opxy::Channel left, opxy::Channe
         k.asleep = 0;
         k.quiet_blocks = 0;
     }
-    Lines lines;
-    for (u32 n = 0; n < kLines; ++n) lines.line[n] = Line{buffer.words + kLineOffset[n], kLineMask[n]};
-    lines.scratch = reinterpret_cast<i16*>(buffer.words + kScratch);
+    const Lines lines = {
+        buffer.words,
+        {Line{buffer.words + kLineOffset[kShiftLine], kLineMask[kShiftLine]},
+         Line{buffer.words + kLineOffset[kShiftLine + 1], kLineMask[kShiftLine + 1]}},
+        buffer.words + kLineOffset[kPreLine],
+        buffer.words + kLineOffset[kShimmerLine],
+        reinterpret_cast<i16*>(buffer.words + kScratch),
+    };
 
     controls(k, parameters);
     // Light balances moon (sub) and sun (up); Shimmer scales both. Its last
@@ -852,9 +725,9 @@ void process(State& state, opxy::Buffer buffer, opxy::Channel left, opxy::Channe
         // The splice searches in progress, a tick's worth each (here, between
         // ticks, where little else is held in registers).
         if ((k.t & (kSearchEvery - 1)) == 0 && k.search[0].owner && k.search[0].phase != kDone)
-            search_step(k.search[0], lines.line[kShiftLine], lines.scratch, kUp);
+            search_step(k.search[0], lines.shift[0], lines.scratch, kUp);
         if ((k.t & (kSearchEvery - 1)) == 0 && k.search[1].owner && k.search[1].phase != kDone)
-            search_step(k.search[1], lines.line[kShiftLine + 1], lines.scratch + kSubScratch, kSub);
+            search_step(k.search[1], lines.shift[1], lines.scratch + kSubScratch, kSub);
         for (i32 ch = 0; ch < 2; ++ch) {
             k.held[ch][0] = k.held[ch][1];
             k.held[ch][1] = k.heard[ch];

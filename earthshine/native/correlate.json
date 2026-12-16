@@ -1,0 +1,6 @@
+{
+  "symbol": "earthshine_native_correlate",
+  "stackBytes": 12,
+  "range": "n >= 0; r forward and c backward by step_bytes/2 samples inside scratch; sums[0..1] accumulate 12-bit products within 32 bits",
+  "reference": "earthshine::correlate_reference (native/correlate.hpp)"
+}

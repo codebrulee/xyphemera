@@ -62,10 +62,14 @@ for k in range(2):  # up, sub
 lines.append(('pre', PRE))  # the input, in mono
 # The shimmer's own delay (Delay, up to 500 ms) before it enters the tank.
 lines.append(('shimdelay', pow2(int(0.5 * R) + 2)))
+# Stagger consecutive power-of-two lines by 72 words (9 x 32-byte cache lines,
+# coprime to the L1 data cache's set count) so simultaneous writes at `t & mask`
+# do not collide in the same cache set.
+LINE_GAP = 72
 offsets, at = [], TANK_WORDS
 for _, n in lines:
     offsets.append(at)
-    at += n
+    at += n + LINE_GAP
 # The shifters' search scratch, one area each (their searches run together),
 # in 16-bit samples: a match plus its 2 x search + match lags. Up first
 # (220, 265), then sub (441, 331); two samples a word.

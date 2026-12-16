@@ -6,8 +6,8 @@ namespace earthshine {
 namespace tables {
 using opxy::i32;
 using opxy::u32;
-const u32 kWords = 72425;  // buffer words used, scratch included
-const u32 kScratch = 71168;  // the search scratch's first word
+const u32 kWords = 73505;  // buffer words used, scratch included
+const u32 kScratch = 72248;  // the search scratch's first word
 const u32 kScratchWords = 1257;
 const u32 kSubScratch = 970;  // the sub's area, in samples from kScratch
 const u32 kTankWords = 512;
@@ -19,7 +19,7 @@ const u32 kAllpassLen[3] = {210, 159, 562};
 const u32 kAp1[2] = {996, 1345}, kD1[2] = {6598, 6249}, kAp2[2] = {2667, 3936}, kD2[2] = {5512, 4687};
 const i32 kDecayK[2] = {467194, 480345};
 // Line offsets (words) and masks: 3 all-pass, 8 tank, 2 shifter, 1 predelay, 1 shimmer delay.
-const u32 kLineOffset[15] = {512, 768, 1024, 2048, 3072, 11264, 15360, 23552, 25600, 33792, 37888, 46080, 50176, 54272, 54784};
+const u32 kLineOffset[15] = {512, 840, 1168, 2264, 3360, 11624, 15792, 24056, 26176, 34440, 38608, 46872, 51040, 55208, 55792};
 constexpr u32 kLineMask[15] = {255, 255, 1023, 1023, 8191, 4095, 8191, 2047, 8191, 4095, 8191, 4095, 4095, 511, 16383};
 enum { kAllpassLine = 0, kTankLine = 3, kShiftLine = 11, kPreLine = 13, kShimmerLine = 14, kLines = 15 };
 // Tank lines: kTankLine + half * 4 + (0 ap1, 1 d1, 2 ap2, 3 d2).

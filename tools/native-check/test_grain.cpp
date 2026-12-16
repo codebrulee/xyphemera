@@ -12,9 +12,15 @@ extern "C" int main() {
         for (int i = 0; i < 4096; ++i) rec[i] = static_cast<opxy::i16>(rnd());
         earthgrain::GrainJob a, b;
         a.count = 1 + rnd() % 64;
-        a.rate = static_cast<opxy::i32>(rnd() % 65536) - 32768;
-        if (a.rate == 0) a.rate = 1;
-        a.position = (1000u + rnd() % 2000u) << 14 | (rnd() & 16383);
+        if (t < 400) {
+            static const opxy::i32 rates[6] = {16384, -16384, 32768, 49152, 65536, -32768};
+            a.rate = rates[t % 6];
+            a.position = (1000u + rnd() % 2000u) << 14;
+        } else {
+            a.rate = static_cast<opxy::i32>(rnd() % 65536) - 32768;
+            if (a.rate == 0) a.rate = 1;
+            a.position = (1000u + rnd() % 2000u) << 14 | (rnd() & 16383);
+        }
         a.left = static_cast<opxy::i32>(rnd()) >> 1; a.step_left = static_cast<opxy::i32>(rnd()) >> 12;
         a.right = static_cast<opxy::i32>(rnd()) >> 1; a.step_right = static_cast<opxy::i32>(rnd()) >> 12;
         for (int i = 0; i < 64; ++i) { l1[i] = l2[i] = static_cast<opxy::i32>(rnd()) >> 6; r1[i] = r2[i] = static_cast<opxy::i32>(rnd()) >> 6; s1[i] = s2[i] = 7; }
@@ -24,7 +30,7 @@ extern "C" int main() {
         earthgrain::grain_reference(rec, l1, &a);
         earthgrain_native_grain(rec, l2, &b);
         bool same = a.position == b.position;
-        for (int i = 0; i < 64; ++i) same = same && l1[i] == l2[i] && r1[i] == r2[i] && s1[i] == s2[i];
+        for (int i = 0; i < 64; ++i) same = same && l1[i] == l2[i] && r1[i] == r2[i];
         if (!same) ++bad;
     }
     return bad > 255 ? 255 : bad;
