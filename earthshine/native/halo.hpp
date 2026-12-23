@@ -1,7 +1,7 @@
 #pragma once
-#include <opxy/native.hpp>
-#include <opxy/q31.hpp>
-#include <opxy/types.hpp>
+#include <opxy/system/Native.hpp>
+#include <opxy/math/Q31.hpp>
+#include <opxy/core/Types.hpp>
 
 namespace earthshine {
 // The halo's state: its bands' filter states, and this block's coefficients

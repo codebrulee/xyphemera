@@ -1,7 +1,7 @@
 #pragma once
-#include <opxy/native.hpp>
-#include <opxy/q15.hpp>
-#include <opxy/types.hpp>
+#include <opxy/system/Native.hpp>
+#include <opxy/math/Q15.hpp>
+#include <opxy/core/Types.hpp>
 
 // One lag's correlation products: `n` pairs `step` samples apart, reference forward
 // and candidates back. The device runs native/correlate.s (dual 16x16 MAC).

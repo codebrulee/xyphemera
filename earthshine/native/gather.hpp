@@ -1,6 +1,6 @@
 #pragma once
-#include <opxy/native.hpp>
-#include <opxy/types.hpp>
+#include <opxy/system/Native.hpp>
+#include <opxy/core/Types.hpp>
 
 // Copies `n` samples from a power-of-two circular line into 12-bit signed scratch,
 // shifting right by `shift` and clamping to [-2047, 2047]. The device runs native/gather.s.
