@@ -66,7 +66,7 @@ void number(char* out, i32 n, const char* unit_text, bool tenths = false) {
 }
 
 // The header's captions: Decay in seconds, Tone in hertz, Fine in cents, the rest 0..100.
-void captions(char (&values)[8][header_capacity], const i32 (&slots)[8]) {
+void captions(char (&values)[8][header_capacity], opxy::core::Span<const i32> slots) {
     static const u32 kAmounts[5] = {kLight, kShimmer, kDry, kMod, kWidth};
     for (u32 i : kAmounts) header_amount(values[i], header_capacity, slots[i]);
     const i32 tenths = (curve(kDecayTenths, q15(slots[kDecay])) + 512) >> 10;
@@ -152,15 +152,15 @@ void display_reset(DisplayState& state) {
     state.header.reset();
 }
 
-void display(DisplayState& state, const Input& input, Frame& frame) {
-    const bool still = input.reduced_motion != 0;
-    const i32 dt = clamp(input.elapsed, 0, 102);  // Q10 seconds, late frames clamped
+void display(DisplayState& state, const opxy::EffectScreenInput& input, Frame& frame) {
+    const bool still = input.reducedMotion() != 0;
+    const i32 dt = clamp(input.elapsed(), 0, 102);  // Q10 seconds, late frames clamped
 
     // The shown controls, eased: a turn settles within about 0.15 s.
     static const u32 kSlots[4] = {kLight, kShimmer, kDry, kMod};
     const i32 rate = still || !state.ready ? unit : clamp(dt * 24, 0, unit);
     for (u32 i = 0; i < 4; ++i) {
-        const i32 target = q15(input.slots[kSlots[i]]);
+        const i32 target = q15(input.slots()[kSlots[i]]);
         const i32 step = (target - state.shown[i]) * rate >> 10;
         state.shown[i] = step ? state.shown[i] + step : target;
     }
@@ -169,9 +169,9 @@ void display(DisplayState& state, const Input& input, Frame& frame) {
 
     // The turn: Light's whole sweep turns the Earth once west to east, a new
     // interval a further eighth; Mod drifts it round, 0.12 turns a second at full.
-    const i32 light_now = q15(input.slots[kLight]);
-    const u32 choices = static_cast<u32>(input.choices[0]) | static_cast<u32>(input.choices[1]) << 8 |
-                        static_cast<u32>(input.choices[2]) << 16 | static_cast<u32>(input.choices[3]) << 24;
+    const i32 light_now = q15(input.slots()[kLight]);
+    const u32 choices = static_cast<u32>(input.choice(0)) | static_cast<u32>(input.choice(1)) << 8 |
+                        static_cast<u32>(input.choice(2)) << 16 | static_cast<u32>(input.choice(3)) << 24;
     if (!state.ready) {
         state.spin = state.target = kStart;
         state.last_light = light_now;
@@ -209,21 +209,21 @@ void display(DisplayState& state, const Input& input, Frame& frame) {
     static const char* const kDelays[4] = {"0s", ".1s", ".25s", ".5s"};
     static const char* const kSwells[4] = {"off", ".5s", "1s", "2s"};
     // The Shift row's choices: Delay, Swell, Sub, Up.
-    const u32 delay = input.choices[0] < 4 ? input.choices[0] : 0, swell = input.choices[1] < 4 ? input.choices[1] : 0;
-    const u32 sub = input.choices[2] < 3 ? input.choices[2] : 0, up = input.choices[3] < 3 ? input.choices[3] : 0;
+    const u32 delay = input.choice(0) < 4 ? input.choice(0) : 0, swell = input.choice(1) < 4 ? input.choice(1) : 0;
+    const u32 sub = input.choice(2) < 3 ? input.choice(2) : 0, up = input.choice(3) < 3 ? input.choice(3) : 0;
     char values[8][header_capacity];
-    captions(values, input.slots);
+    captions(values, input.slots());
     u32 page = 0;
     for (u32 col = 0; col < 3; ++col)
-        if (input.shown[col] == kPages[1][col]) page = 1;
-    if (input.shift) {
+        if (input.shown(col) == kPages[1][col]) page = 1;
+    if (input.isShiftHeld()) {
         const u8* row = kPages[page];
         copy(values[row[0]], header_capacity, kDelays[delay]);
         copy(values[row[1]], header_capacity, kSwells[swell]);
         copy(values[row[2]], header_capacity, kSub[sub]);
         copy(values[row[3]], header_capacity, kUp[up]);
     }
-    page_header(state.header, input, frame, kTitles[input.shift ? 1 + page : 0], values, kNodeBars, kPages);
+    page_header(state.header, input, frame, kTitles[input.isShiftHeld() ? 1 + page : 0], values, kNodeBars, kPages);
 
     // The intervals under the icons.
     text(frame, kTextSub, kSubX - kSubWidth[sub] / 2, kLabelY, unit, kSub[sub]);
@@ -231,12 +231,12 @@ void display(DisplayState& state, const Input& input, Frame& frame) {
 
     // The pointer, from the moon's end of the dial to the sun's.
     const i32 dial = kMoonTenths + share(kSunTenths - kMoonTenths, light);
-    place(frame, kNodePointer, px(kCx), px(kCy), unit, kShadePointer, fill_and_stroke);
+    place(frame, kNodePointer, px(kCx), px(kCy), unit, kShadePointer, opxy::draw::Paint::fill_and_stroke);
     turn(frame, kNodePointer, rotation(-dial));
 
     // The Earth, nearer with more dry, in whole pixels.
     const i32 r_px = (px(kFar) + share(px(kNear - kFar), dry) + 512) >> 10, radius = px(r_px);
-    place(frame, kNodeDisc, px(kCx), px(kCy), radius / 32, kShadeNight, fill_and_stroke);
+    place(frame, kNodeDisc, px(kCx), px(kCy), radius / 32, kShadeNight, opxy::draw::Paint::fill_and_stroke);
 
     // The sun: from behind the Earth at the moon's end to behind us at the sun's.
     // Its nearness moves in steps that move the terminator 2 px, so the day
@@ -254,7 +254,7 @@ void display(DisplayState& state, const Input& input, Frame& frame) {
         day_side(frame.paths[kNodeDay], radius, sz, sun_x, sun_y);
     }
     if (radius * (1024 + sz) >> 10 < 614) hide(frame, kNodeDay);
-    else place(frame, kNodeDay, px(kCx), px(kCy), unit, kShadeDay, fill_and_stroke);
+    else place(frame, kNodeDay, px(kCx), px(kCy), unit, kShadeDay, opxy::draw::Paint::fill_and_stroke);
 
     // The axis: its lean and tip, nodding wider with Mod.
     const i32 depth = static_cast<i32>(root(static_cast<u32>(mod) << 15)) * kWobble >> 15;
@@ -263,7 +263,7 @@ void display(DisplayState& state, const Input& input, Frame& frame) {
     const i32 cl = sine(lean + 900), sl = sine(lean), ct = sine(tip + 900), st = sine(tip);
     // Through the poles and 6 px past the limb either side.
     const i32 reach = px(r_px + 6);
-    place(frame, kNodeAxis, px(kCx), px(kCy), clamp(reach / kAxisHalf, 64, 2 * unit), kShadeAxis, fill_and_stroke);
+    place(frame, kNodeAxis, px(kCx), px(kCy), clamp(reach / kAxisHalf, 64, 2 * unit), kShadeAxis, opxy::draw::Paint::fill_and_stroke);
     turn(frame, kNodeAxis, rotation(lean));
 
     // The meridians: great circles through the poles, a sixth of a turn apart,
@@ -294,7 +294,7 @@ void display(DisplayState& state, const Input& input, Frame& frame) {
             path.key = path_key ? path_key : 1;
             meridian(path, r_px, nlx, nly, nfx, nfy);
         }
-        place(frame, kNodeMeridians + m, px(kCx), px(kCy), unit, kShadeMeridian, stroke);
+        place(frame, kNodeMeridians + m, px(kCx), px(kCy), unit, kShadeMeridian, opxy::draw::Paint::stroke);
     }
 }
 }

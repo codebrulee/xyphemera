@@ -3,8 +3,8 @@
 #include "native/gather.hpp"
 #include "native/halo.hpp"
 #include "native/tank.hpp"
-#include <opxy/q31.hpp>
-#include <opxy/q15.hpp>
+#include <opxy/math/Q31.hpp>
+#include <opxy/math/Q15.hpp>
 
 // Earthshine: a shimmer reverb whose tail is fed back through pitch shifters. The sub
 // layer sits an interval under the notes (one octave by default); the up layer

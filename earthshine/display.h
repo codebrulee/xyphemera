@@ -1,5 +1,5 @@
 #pragma once
-#include <opxy/page_header.hpp>
+#include <opxy/ui/PageHeader.hpp>
 
 namespace earthshine {
 // Matches resources.display in definition.json: paths, points, nodes, texts,

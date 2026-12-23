@@ -1,5 +1,5 @@
 {
-  "schema": 1,
+  "schema": 2,
   "id": "earthshine",
   "name": "Earthshine",
   "press": "page",
@@ -13,7 +13,9 @@
         "minimum": 1000,
         "maximum": 20000
       },
-      "display": "duration"
+      "slot": 0,
+      "unit": "ms",
+      "caption": "valueWithUnit"
     },
     {
       "id": "tone",
@@ -24,7 +26,9 @@
         "minimum": 0,
         "maximum": 1
       },
-      "display": "percent"
+      "slot": 1,
+      "unit": "none",
+      "caption": "stock00to99"
     },
     {
       "id": "light",
@@ -35,7 +39,9 @@
         "minimum": 0,
         "maximum": 1
       },
-      "display": "percent"
+      "slot": 2,
+      "unit": "none",
+      "caption": "stock00to99"
     },
     {
       "id": "shimmer",
@@ -46,7 +52,9 @@
         "minimum": 0,
         "maximum": 1
       },
-      "display": "percent"
+      "slot": 3,
+      "unit": "none",
+      "caption": "stock00to99"
     },
     {
       "id": "dry",
@@ -57,7 +65,9 @@
         "minimum": 0,
         "maximum": 1
       },
-      "display": "percent"
+      "slot": 4,
+      "unit": "none",
+      "caption": "stock00to99"
     },
     {
       "id": "mod",
@@ -68,7 +78,9 @@
         "minimum": 0,
         "maximum": 1
       },
-      "display": "percent"
+      "slot": 5,
+      "unit": "none",
+      "caption": "stock00to99"
     },
     {
       "id": "fine",
@@ -79,7 +91,10 @@
         "minimum": -1,
         "maximum": 1
       },
-      "display": "bipolar"
+      "slot": 6,
+      "unit": "percent",
+      "caption": "valueWithUnit",
+      "sign": "always"
     },
     {
       "id": "width",
@@ -90,7 +105,9 @@
         "minimum": 0,
         "maximum": 1
       },
-      "display": "percent"
+      "slot": 7,
+      "unit": "none",
+      "caption": "stock00to99"
     }
   ],
   "shift": [
@@ -98,59 +115,109 @@
       "id": "delay",
       "label": "Delay",
       "default": 0,
-      "display": "enum",
       "mapping": {
         "kind": "enum",
         "labels": [
-          "0ms",
-          "100ms",
-          "250ms",
-          "500ms"
+          {
+            "id": "choice0",
+            "label": "0ms"
+          },
+          {
+            "id": "choice1",
+            "label": "100ms"
+          },
+          {
+            "id": "choice2",
+            "label": "250ms"
+          },
+          {
+            "id": "choice3",
+            "label": "500ms"
+          }
         ]
-      }
+      },
+      "slot": 0,
+      "unit": "none",
+      "caption": "enumLabel"
     },
     {
       "id": "swell",
       "label": "Swell",
       "default": 0,
-      "display": "enum",
       "mapping": {
         "kind": "enum",
         "labels": [
-          "off",
-          "500ms",
-          "1s",
-          "2s"
+          {
+            "id": "off",
+            "label": "off"
+          },
+          {
+            "id": "choice1",
+            "label": "500ms"
+          },
+          {
+            "id": "choice2",
+            "label": "1s"
+          },
+          {
+            "id": "choice3",
+            "label": "2s"
+          }
         ]
-      }
+      },
+      "slot": 1,
+      "unit": "none",
+      "caption": "enumLabel"
     },
     {
       "id": "sub",
       "label": "Sub",
       "default": 0,
-      "display": "enum",
       "mapping": {
         "kind": "enum",
         "labels": [
-          "-12",
-          "-24",
-          "-7"
+          {
+            "id": "choice0",
+            "label": "-12"
+          },
+          {
+            "id": "choice1",
+            "label": "-24"
+          },
+          {
+            "id": "choice2",
+            "label": "-7"
+          }
         ]
-      }
+      },
+      "slot": 2,
+      "unit": "none",
+      "caption": "enumLabel"
     },
     {
       "id": "up",
       "label": "Up",
       "default": 0,
-      "display": "enum",
       "mapping": {
         "kind": "enum",
         "labels": [
-          "+12",
-          "rise",
-          "fall"
+          {
+            "id": "choice0",
+            "label": "+12"
+          },
+          {
+            "id": "rise",
+            "label": "rise"
+          },
+          {
+            "id": "fall",
+            "label": "fall"
+          }
         ]
-      }
+      },
+      "slot": 3,
+      "unit": "none",
+      "caption": "enumLabel"
     }
   ],
   "presets": {},
@@ -165,5 +232,89 @@
       "texts": 18,
       "palette": 5
     }
+  },
+  "savedOrder": {
+    "parameters": [
+      [
+        "decay",
+        false,
+        []
+      ],
+      [
+        "tone",
+        false,
+        []
+      ],
+      [
+        "light",
+        false,
+        []
+      ],
+      [
+        "shimmer",
+        false,
+        []
+      ],
+      [
+        "dry",
+        false,
+        []
+      ],
+      [
+        "mod",
+        false,
+        []
+      ],
+      [
+        "fine",
+        false,
+        []
+      ],
+      [
+        "width",
+        false,
+        []
+      ]
+    ],
+    "shift": [
+      [
+        "delay",
+        false,
+        [
+          "choice0",
+          "choice1",
+          "choice2",
+          "choice3"
+        ]
+      ],
+      [
+        "swell",
+        false,
+        [
+          "off",
+          "choice1",
+          "choice2",
+          "choice3"
+        ]
+      ],
+      [
+        "sub",
+        false,
+        [
+          "choice0",
+          "choice1",
+          "choice2"
+        ]
+      ],
+      [
+        "up",
+        false,
+        [
+          "choice0",
+          "rise",
+          "fall"
+        ]
+      ]
+    ]
   }
 }
